@@ -15,13 +15,17 @@ const interp = @import("../expr/interp.zig");
 const cpu_mod = @import("../jit/cpu.zig");
 const common = @import("common.zig");
 
+const zon = @import("zon");
+
 const vs = vapoursynth.vapoursynth4;
-const vsh = vapoursynth.vshelper;
 const ZAPI = vapoursynth.ZAPI;
 
 const allocator = std.heap.c_allocator;
 pub const filter_name = "Select";
-pub const params = "clip_src:vnode[];prop_src:vnode[];expr:data[];";
+pub const params: [:0]const u8 = if (zon.vulkan)
+    "clip_src:vnode[]:all;prop_src:vnode[]:all;expr:data[];"
+else
+    "clip_src:vnode[];prop_src:vnode[];expr:data[];";
 
 const max_planes = 3;
 
@@ -272,14 +276,27 @@ fn createImpl(
         allocator.free(prop_src);
     };
 
+    // Validate `clip_src` residency: all clip_src clips must match; `prop_src` supplies only
+    // host-side frame properties and may have either CPU or GPU residency.
+    const is_gpu: bool = if (zon.vulkan) switch (common.checkUniformResidency(zapi, clip_src)) {
+        .cpu => false,
+        .gpu => true,
+        .mixed => |idx| return common.fail(
+            map_out,
+            filter_name,
+            "clip_src cannot mix CPU and GPU clips (clip_src[{d}] differs from clip_src[0]); insert std.GPUUpload or std.GPUDownload explicitly",
+            .{idx},
+        ),
+    } else false;
+
     // Validate `clip_src`: constant and identical VideoInfo + equal numFrames (Y17).
     const vi0 = zapi.getVideoInfo(clip_src[0]);
-    if (!vsh.isConstantVideoFormat(vi0)) {
+    if (!vi0.isConstant()) {
         return common.fail(map_out, filter_name, "clip_src must have constant format and dimensions", .{});
     }
     for (clip_src[1..], 1..) |node, i| {
         const vi = zapi.getVideoInfo(node);
-        if (!vsh.isConstantVideoFormat(vi) or !vsh.isSameVideoInfo(vi0, vi) or vi.numFrames != vi0.numFrames) {
+        if (!vi.isConstant() or !vi0.isSame(vi) or vi.numFrames != vi0.numFrames) {
             return common.fail(map_out, filter_name, "clip_src[{d}] must have identical format, dimensions, and length to clip_src[0]", .{i});
         }
     }
@@ -291,7 +308,7 @@ fn createImpl(
 
     for (prop_src, 0..) |node, i| {
         const vi = zapi.getVideoInfo(node);
-        if (!vsh.isConstantVideoFormat(vi)) {
+        if (!vi.isConstant()) {
             return common.fail(map_out, filter_name, "prop_src[{d}] must have constant format", .{i});
         }
         prop_num_frames[i] = vi.numFrames;
@@ -398,5 +415,5 @@ fn createImpl(
     }
     common.fillDeps(deps[clip_src.len..], prop_src, prop_num_frames, data.out_vi.numFrames);
 
-    zapi.createVideoFilter(out, filter_name, &data.out_vi, selectGetFrame, selectFree, .Parallel, deps, data);
+    zapi.createVideoFilterEx(out, filter_name, &data.out_vi, selectGetFrame, selectFree, .Parallel, .{ .gpu_output = is_gpu }, deps, data);
 }

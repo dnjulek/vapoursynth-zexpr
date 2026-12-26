@@ -14,6 +14,23 @@ const scratch_allocator = std.heap.c_allocator;
 
 pub const ArgError = error{Invalid};
 
+pub const UniformResidency = union(enum) {
+    cpu,
+    gpu,
+    mixed: usize,
+};
+
+/// Check that every clip in `nodes` shares the same CPU/GPU residency (R82 API 4.3).
+pub fn checkUniformResidency(zapi: ZAPI, nodes: []const *vs.Node) UniformResidency {
+    const first = zapi.getNodeResidency(nodes[0]);
+    for (nodes[1..], 1..) |node, i| {
+        if (zapi.getNodeResidency(node) != first) {
+            return .{ .mixed = i };
+        }
+    }
+    return if (first == .GPU) .gpu else .cpu;
+}
+
 /// Format `prefix: fmt` into `buf` as a C string, truncating messages that do not fit.
 fn formatMsg(buf: *[512]u8, comptime prefix: []const u8, comptime fmt: []const u8, args: anytype) [:0]const u8 {
     var w: std.Io.Writer = .fixed(buf[0 .. buf.len - 1]);

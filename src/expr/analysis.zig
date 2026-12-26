@@ -223,6 +223,10 @@ pub fn analyze(
                 res.uses_props = true;
                 res.value_types.items[idx] = .f32;
             },
+            .load_builtin => |lb| {
+                res.uses_props = true;
+                res.value_types.items[idx] = if (prog.opt_int and lb.is_i32) .i32 else .f32;
+            },
             .coord_x => {
                 res.uses_x = true;
                 res.value_types.items[idx] = if (prog.opt_int) .i32 else .f32;

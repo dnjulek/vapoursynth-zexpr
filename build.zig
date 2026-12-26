@@ -9,16 +9,37 @@ pub fn build(b: *std.Build) void {
     const optimize = b.standardOptimizeOption(.{});
     const strip = b.option(bool, "strip", "Strip debug symbols from the plugin library") orelse (optimize != .debug);
     const win_dllmain = b.option(bool, "win-dllmain", "Link Windows DllMain teardown hook (disable only for negative-control leak tests)") orelse true;
+    const default_vulkan = !(target.result.os.tag == .macos and target.result.cpu.arch != .aarch64);
+    const enable_vulkan = b.option(bool, "vulkan", "Enable VapourSynth R82 Vulkan 1.4 GPU backend (default: true except x86_64-macos)") orelse default_vulkan;
+    const vk_xml_override = b.option([]const u8, "vk-xml", "Override path to Vulkan registry vk.xml");
 
     const asmjit_bundle = asmjit_build.create(b, target, optimize);
 
-    // Plugin metadata options (version as SemanticVersion).
+    // Plugin metadata options (version as SemanticVersion + vulkan flag).
     const zon_options = b.addOptions();
     zon_options.addOption(
         std.SemanticVersion,
         "version",
         std.SemanticVersion.parse(build_zon.version) catch @panic("invalid version in build.zig.zon"),
     );
+    zon_options.addOption(bool, "vulkan", enable_vulkan);
+
+    // Optional Vulkan bindings.
+    var vulkan_mod: ?*std.Build.Module = null;
+    if (enable_vulkan) {
+        const vk_headers_opt = if (vk_xml_override == null) b.lazyDependency("vulkan_headers", .{}) else null;
+        const vk_xml_opt: ?std.Build.LazyPath = if (vk_xml_override) |p|
+            .{ .cwd_relative = p }
+        else if (vk_headers_opt) |h|
+            h.path("registry/vk.xml")
+        else
+            null;
+        if (vk_xml_opt) |vk_xml| {
+            if (b.lazyDependency("vulkan_zig", .{ .registry = vk_xml })) |vk_dep| {
+                vulkan_mod = vk_dep.module("vulkan-zig");
+            }
+        }
+    }
 
     // Plugin shared library (`zig-out/lib/libzexpr.so`).
     const vs_dep = b.dependency("vapoursynth", .{
@@ -34,6 +55,7 @@ pub fn build(b: *std.Build) void {
     });
     plugin_mod.addImport("vapoursynth", vs_dep.module("vapoursynth"));
     plugin_mod.addOptions("zon", zon_options);
+    if (vulkan_mod) |vmod| plugin_mod.addImport("vulkan", vmod);
     asmjit_build.wireShim(b, asmjit_bundle, plugin_mod);
     if (target.result.os.tag == .windows and win_dllmain) {
         plugin_mod.addCSourceFile(.{

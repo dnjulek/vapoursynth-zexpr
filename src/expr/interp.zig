@@ -800,6 +800,7 @@ pub const PlaneContext = struct {
     height: usize,
     frame_n: i32,
     props: []const f32,
+    builtin_vals: []const EvalVal = &.{},
 };
 
 pub const ScalarContext = struct {
@@ -807,6 +808,7 @@ pub const ScalarContext = struct {
     height: i32,
     frame_n: i32,
     props: []const f32,
+    builtin_vals: []const EvalVal = &.{},
 };
 
 /// Evaluate a scalar expression (for `Select` / `PropExpr` / constant tests).
@@ -833,6 +835,7 @@ pub fn evalScalar(
             .const_f32 => |v| .{ .f = v },
             .const_i32 => |v| .{ .i = v },
             .load_prop => |pid| .{ .f = if (pid < ctx.props.len) ctx.props[pid] else std.math.nan(f32) },
+            .load_builtin => |lb| if (lb.builtin_idx < ctx.builtin_vals.len) ctx.builtin_vals[lb.builtin_idx] else .{ .f = 0.0 },
             .frame_n => if (prog.opt_int) .{ .i = ctx.frame_n } else .{ .f = @floatFromInt(ctx.frame_n) },
             .plane_width => if (prog.opt_int) .{ .i = ctx.width } else .{ .f = @floatFromInt(ctx.width) },
             .plane_height => if (prog.opt_int) .{ .i = ctx.height } else .{ .f = @floatFromInt(ctx.height) },
@@ -937,6 +940,7 @@ pub fn evalPlane(
                         break :blk .{ .f = loadSample(ctx.srcs[abs_acc.clip], ctx.src_strides[abs_acc.clip], fmt, sx, sy) };
                     },
                     .load_prop => |pid| .{ .f = if (pid < ctx.props.len) ctx.props[pid] else std.math.nan(f32) },
+                    .load_builtin => |lb| if (lb.builtin_idx < ctx.builtin_vals.len) ctx.builtin_vals[lb.builtin_idx] else .{ .f = 0.0 },
                     .coord_x => if (prog.opt_int) .{ .i = x_i32 } else .{ .f = @floatFromInt(x_i32) },
                     .coord_y => if (prog.opt_int) .{ .i = y_i32 } else .{ .f = @floatFromInt(y_i32) },
                     .frame_n => if (prog.opt_int) .{ .i = ctx.frame_n } else .{ .f = @floatFromInt(ctx.frame_n) },

@@ -106,7 +106,7 @@ fn computeInvariance(
     for (prog.nodes.items, 0..) |node, idx| {
         if (idx != prog.root and info.use_counts.items[idx] == 0) continue;
         inv[idx] = switch (node) {
-            .const_f32, .const_i32, .frame_n, .load_prop, .plane_width, .plane_height => .frame,
+            .const_f32, .const_i32, .frame_n, .load_prop, .load_builtin, .plane_width, .plane_height => .frame,
             .coord_y => .row,
             .coord_x, .load_clip, .load_rel, .arg_extrema, .arg_sort_elem => .pixel,
             .load_abs => |la| @fromBackingInt(@max(@backingInt(inv[la.x]), @backingInt(inv[la.y]))),
@@ -226,7 +226,7 @@ fn estimateRpnStats(
         fn run(p: *const ast.Program, inv: []const Invariance, cf: []const ?f32, i: ast.NodeIdx) bool {
             if (inv[i] != .pixel or cf[i] != null) return false;
             return switch (p.nodes.items[i]) {
-                .const_f32, .const_i32, .coord_x, .coord_y, .frame_n, .load_prop, .plane_width, .plane_height => false,
+                .const_f32, .const_i32, .coord_x, .coord_y, .frame_n, .load_prop, .load_builtin, .plane_width, .plane_height => false,
                 else => true,
             };
         }
@@ -1768,6 +1768,7 @@ fn evalHoistedStage(
             .const_i32, .load_prop, .coord_y, .frame_n, .plane_width, .plane_height => {
                 if (leafReg(b, env, spec, node, out_ty)) |reg| hoisted_slots[idx] = .{ .reg = reg, .owned = false };
             },
+            .load_builtin => unreachable,
             .load_abs => |la| {
                 const fmt = spec.src_fmts[la.clip];
                 const ix = emitAbsXOffset(b, resolveSlotReg(b, prog, info, env, hoisted_slots, la.x), info.value_types.items[la.x], spec.width, la.mode, bpsShift(fmt.bytesPerSample()));
@@ -2314,6 +2315,7 @@ fn evalDagVectors(
                 .const_i32, .load_prop, .coord_x, .coord_y, .frame_n, .plane_width, .plane_height => {
                     if (leafReg(b, env, spec, node, out_ty)) |reg| slots[idx] = .{ .reg = reg, .owned = false };
                 },
+                .load_builtin => unreachable,
                 .load_clip => |clip| {
                     const dst = b.newVec();
                     const fmt = spec.src_fmts[clip];

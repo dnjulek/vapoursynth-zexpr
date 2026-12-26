@@ -158,6 +158,12 @@ pub const Node = union(enum) {
         mode: BoundaryMode,
     },
     load_prop: u32,
+    /// Dynamic runtime built-in slot (e.g. per-frame `_Range`-dependent `plane_min`/`plane_max` on GPU)
+    /// preserving exact `opt=1` integer typing.
+    load_builtin: struct {
+        builtin_idx: u32,
+        is_i32: bool,
+    },
     coord_x,
     coord_y,
     frame_n,

@@ -5,12 +5,22 @@
     .minimum_zig_version = "0.17.1",
     .dependencies = .{
         .vapoursynth = .{
-            .url = "git+https://github.com/dnjulek/vapoursynth-zig.git#07137c2f5e336b9cedd9afd74af889ae2cff09d9",
-            .hash = "vapoursynth-4.0.0-jLYMQ3PmAgAVuS7eVi3E1g8dbA165g8YgSbFKguenIyS",
+            .url = "git+https://github.com/dnjulek/vapoursynth-zig.git#2320cc01b6e20df4cc060ec136ee2d357e2be414",
+            .hash = "vapoursynth-5.0.0-jLYMQ5-sAwAik9QdyapululCUPjFk9SDUL3ZPHIHanp4",
         },
         .asmjit = .{
             .url = "git+https://github.com/asmjit/asmjit#677a10bac2c24f7e068cf1f9e675bf51c7b534ea",
             .hash = "N-V-__8AAOHYowDas2Yh9UHr5lYtI4kd6HWN4SlxvH8GWIAl",
+        },
+        .vulkan_zig = .{
+            .url = "git+https://github.com/Snektron/vulkan-zig.git#6727ebe2c764eb621a2b56c460b4acded72e76fd",
+            .hash = "vulkan-0.0.0-r7Ytx_KJAwA4dG8cx7pUBhfdqz80XWCV7xsCFHCA1upR",
+            .lazy = true,
+        },
+        .vulkan_headers = .{
+            .url = "https://github.com/KhronosGroup/Vulkan-Headers/archive/refs/tags/v1.4.357.tar.gz",
+            .hash = "N-V-__8AAO2WewIbm0OeFBxoD5LxmEzZigF1yXmgGLuahMD5",
+            .lazy = true,
         },
     },
     .paths = .{

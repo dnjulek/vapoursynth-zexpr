@@ -16,12 +16,17 @@ const interp = @import("../expr/interp.zig");
 const cpu_mod = @import("../jit/cpu.zig");
 const common = @import("common.zig");
 
+const zon = @import("zon");
+
 const vs = vapoursynth.vapoursynth4;
 const ZAPI = vapoursynth.ZAPI;
 
 const allocator = std.heap.c_allocator;
 pub const filter_name = "PropExpr";
-pub const params = "clips:vnode[];dict:func:opt;any";
+pub const params: [:0]const u8 = if (zon.vulkan)
+    "clips:vnode[]:all;dict:func:opt;any"
+else
+    "clips:vnode[];dict:func:opt;any";
 
 const CompiledExpr = struct {
     prog: ast.Program,
@@ -482,5 +487,7 @@ fn createImpl(
 
     common.fillDeps(deps, nodes, clip_num_frames, data.out_vi.numFrames);
 
-    zapi.createVideoFilter(out, filter_name, &data.out_vi, propExprGetFrame, propExprFree, .Parallel, deps, data);
+    // Output residency follows clips[0]; clips[1..] only supply host-side frame properties.
+    const is_gpu = zon.vulkan and zapi.getNodeResidency(nodes[0]) == .GPU;
+    zapi.createVideoFilterEx(out, filter_name, &data.out_vi, propExprGetFrame, propExprFree, .Parallel, .{ .gpu_output = is_gpu }, deps, data);
 }

@@ -1,6 +1,6 @@
 # vapoursynth-zexpr
 
-A high-performance VapourSynth expression plugin written in Zig and JIT-compiled with AsmJit.
+A high-performance VapourSynth expression plugin written in Zig, JIT-compiled with AsmJit on CPU and compiled directly to SPIR-V 1.6 on Vulkan 1.4 GPUs.
 
 ---
 
@@ -112,9 +112,19 @@ Atomic frame-property editor in `akarin` style (`dict=lambda: {...}`, exact `int
 
 ---
 
+## GPU Support (Vulkan 1.4)
+
+With VapourSynth R82+ (API 4.3), `zexpr.Expr`, `zexpr.Select`, and `zexpr.PropExpr` accept GPU-resident clips directly (`vnode:all`) and return GPU-resident clips without host round-trips on Windows, Linux, and Apple Silicon macOS (Intel macOS is CPU-only to match VapourSynth R82's `VS_NO_GPU_SUPPORT`; CPU-only builds are also available anywhere via `-Dvulkan=false`):
+
+- **`zexpr.Expr` (GPU):** compiles expressions directly to SPIR-V 1.6 in pure Zig (no GLSL/shaderc runtime dependency), hoisting pixel-invariant subexpressions to host evaluation once per frame and caching pipelines across constant-only changes. Requires constant format and dimensions on GPU clips (insert `std.GPUDownload` for variable clips or expressions exceeding GPU complexity limits), and rejects mixing CPU and GPU clips in `clips`.
+- **`zexpr.Select` & `zexpr.PropExpr` (GPU):** zero-shader pass-through; `prop_src` in `Select` and `clips[1..]` in `PropExpr` may have different residency from the output clip.
+- **GPU float nuances vs CPU:** on drivers where `shaderDenormPreserveFloat32` is unsupported, `f32` subnormals may flush to zero in arithmetic/comparisons (use `abs` safely; `f16` denormals are preserved when the device advertises `shaderDenormPreserveFloat16`); on NVIDIA drivers, negating a comparison result (`x 0 > neg`) may yield `+0.0` instead of `-0.0` in float outputs.
+
+---
+
 ## Installation & Usage
 
-Install from PyPI (autoloads into VapourSynth R75+):
+Install from PyPI (autoloads into VapourSynth R82+):
 
 ```sh
 pip install vapoursynth-zexpr

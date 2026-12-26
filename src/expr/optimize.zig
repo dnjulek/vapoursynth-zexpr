@@ -56,6 +56,7 @@ fn nodeCseKey(node: ast.Node) ?CseKey {
         .load_rel => |r| .{ .tag = 4, .a = r.clip, .b = @bitCast(r.dx), .c = @bitCast(r.dy), .extra = @backingInt(r.mode) },
         .load_abs => |la| .{ .tag = 5, .a = la.clip, .b = la.x, .c = la.y, .extra = @backingInt(la.mode) },
         .load_prop => |pid| .{ .tag = 6, .a = pid, .b = 0, .c = 0, .extra = 0 },
+        .load_builtin => |lb| .{ .tag = 15, .a = lb.builtin_idx, .b = @intFromBool(lb.is_i32), .c = 0, .extra = 0 },
         .coord_x => .{ .tag = 7, .a = 0, .b = 0, .c = 0, .extra = 0 },
         .coord_y => .{ .tag = 8, .a = 0, .b = 0, .c = 0, .extra = 0 },
         .frame_n => .{ .tag = 9, .a = 0, .b = 0, .c = 0, .extra = 0 },
@@ -77,6 +78,7 @@ const KnownType = enum(u8) {
 fn nodeKnownType(nodes: []const ast.Node, idx: ast.NodeIdx) KnownType {
     return switch (nodes[idx]) {
         .const_f32, .load_prop, .arg_extrema, .arg_sort_elem => .f32,
+        .load_builtin => |lb| if (lb.is_i32) .i32 else .f32,
         .const_i32, .coord_x, .coord_y, .frame_n, .plane_width, .plane_height => .i32,
         .load_clip, .load_rel, .load_abs => .unknown,
         .unary => |u| switch (u.op) {
@@ -163,7 +165,7 @@ fn rewriteAndCsePass(
 
     for (old_nodes, 0..) |node, old_idx| {
         const out_idx: ast.NodeIdx = switch (node) {
-            .const_f32, .const_i32, .load_clip, .load_rel, .load_prop, .coord_x, .coord_y, .frame_n, .plane_width, .plane_height, .arg_extrema, .arg_sort_elem => try intern(allocator, &new_nodes, &cse, node),
+            .const_f32, .const_i32, .load_clip, .load_rel, .load_prop, .load_builtin, .coord_x, .coord_y, .frame_n, .plane_width, .plane_height, .arg_extrema, .arg_sort_elem => try intern(allocator, &new_nodes, &cse, node),
             .load_abs => |la| try intern(allocator, &new_nodes, &cse, .{ .load_abs = .{
                 .clip = la.clip,
                 .x = remap[la.x],

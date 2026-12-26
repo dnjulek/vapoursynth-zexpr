@@ -18,4 +18,6 @@ comptime {
     _ = @import("expr/lower.zig");
     _ = @import("expr/optimize.zig");
     _ = @import("expr/analysis.zig");
+    _ = @import("gpu/gpu_ir.zig");
+    _ = @import("gpu/spirv_emit.zig");
 }

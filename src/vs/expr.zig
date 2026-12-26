@@ -16,13 +16,17 @@ const lut_mod = @import("../jit/lut.zig");
 const plane_cache = @import("../jit/plane_cache.zig");
 const common = @import("common.zig");
 
+const zon = @import("zon");
+
 const vs = vapoursynth.vapoursynth4;
-const vsh = vapoursynth.vshelper;
 const ZAPI = vapoursynth.ZAPI;
 
 const allocator = std.heap.c_allocator;
 pub const filter_name = "Expr";
-pub const params = "clips:vnode[];expr:data[];format:int:opt;opt:int:opt;boundary:int:opt;";
+pub const params: [:0]const u8 = if (zon.vulkan)
+    "clips:vnode[]:all;expr:data[];format:int:opt;opt:int:opt;boundary:int:opt;"
+else
+    "clips:vnode[];expr:data[];format:int:opt;opt:int:opt;boundary:int:opt;";
 
 const max_planes = 3;
 
@@ -476,7 +480,7 @@ fn exprGetFrameDynamic(
     } else vf0;
 
     // 3. C3 advertised out_vi invariants (prevents VapourSynth `logFatal` abort on frame mismatch).
-    if (d.out_vi.format.colorFamily != .Undefined and !vsh.isSameVideoFormat(&d.out_vi.format, &dst_vf)) {
+    if (d.out_vi.format.colorFamily != .Undefined and !d.out_vi.format.isSame(&dst_vf)) {
         zapi.setFilterError("Expr: frame format does not match clip video info format");
         return null;
     }
@@ -488,7 +492,7 @@ fn exprGetFrameDynamic(
         zapi.setFilterError("Expr: frame height does not match clip video info height");
         return null;
     }
-    if (!vsh.areValidDimensions(&dst_vf, fw0, fh0)) {
+    if (!dst_vf.areValidDimensions(fw0, fh0)) {
         zapi.setFilterError("Expr: frame dimensions are not compatible with output format subsampling");
         return null;
     }
@@ -1007,6 +1011,17 @@ fn createImpl(
         allocator.free(nodes);
     }
 
+    const is_gpu: bool = if (zon.vulkan) switch (common.checkUniformResidency(zapi, nodes)) {
+        .cpu => false,
+        .gpu => true,
+        .mixed => |idx| return common.fail(
+            map_out,
+            filter_name,
+            "cannot mix CPU and GPU clips (clips[{d}] differs from clips[0]); insert std.GPUUpload or std.GPUDownload explicitly",
+            .{idx},
+        ),
+    } else false;
+
     const vi0 = zapi.getVideoInfo(nodes[0]);
 
     const clip_num_frames = try allocator.alloc(i32, nodes.len);
@@ -1102,7 +1117,7 @@ fn createImpl(
         if (common.toSampleFormat(out_vi.format) == null) {
             return common.fail(map_out, filter_name, "unsupported output sample format", .{});
         }
-        if (!vsh.areValidDimensions(&out_vi.format, out_vi.width, out_vi.height)) {
+        if (!out_vi.format.areValidDimensions(out_vi.width, out_vi.height)) {
             return common.fail(
                 map_out,
                 filter_name,
@@ -1113,7 +1128,7 @@ fn createImpl(
     }
     if (ref_w != 0 or ref_h != 0) {
         if (ref_fmt) |rf| {
-            if (!vsh.areValidDimensions(&rf, ref_w, ref_h)) {
+            if (!rf.areValidDimensions(ref_w, ref_h)) {
                 return common.fail(
                     map_out,
                     filter_name,
@@ -1122,7 +1137,7 @@ fn createImpl(
                 );
             }
         }
-        if (has_format_override and !vsh.areValidDimensions(&override_fmt, ref_w, ref_h)) {
+        if (has_format_override and !override_fmt.areValidDimensions(ref_w, ref_h)) {
             return common.fail(
                 map_out,
                 filter_name,
@@ -1163,6 +1178,24 @@ fn createImpl(
         plane_exprs[p] = common.getDataAllowEmpty(zapi, in, "expr", src_idx) orelse {
             return common.fail(map_out, filter_name, "failed to read expr[{d}]", .{src_idx});
         };
+    }
+
+    if (zon.vulkan and is_gpu) {
+        const expr_gpu = @import("../gpu/expr_gpu.zig");
+        try expr_gpu.createGpu(
+            zapi,
+            out,
+            map_out,
+            nodes,
+            clip_num_frames,
+            out_vi,
+            plane_exprs,
+            opt_val == 1,
+            default_boundary,
+            any_var_fmt,
+            any_var_res,
+        );
+        return;
     }
 
     // Detect host CPU + probe core alignment (S5, L4).

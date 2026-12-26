@@ -221,7 +221,7 @@ fn runPhaseAOnce(allocator: std.mem.Allocator, prog: *ast.Program, profile: inte
 
     for (old_nodes, 0..) |node, old_idx| {
         const out_idx: ast.NodeIdx = switch (node) {
-            .const_f32, .const_i32, .load_clip, .load_rel, .load_prop, .coord_x, .coord_y, .frame_n, .plane_width, .plane_height, .arg_sort_elem => blk: {
+            .const_f32, .const_i32, .load_clip, .load_rel, .load_prop, .load_builtin, .coord_x, .coord_y, .frame_n, .plane_width, .plane_height, .arg_sort_elem => blk: {
                 const idx: ast.NodeIdx = @intCast(new_nodes.items.len);
                 try new_nodes.append(allocator, node);
                 break :blk idx;
@@ -385,7 +385,7 @@ fn runPhaseB(allocator: std.mem.Allocator, prog: *ast.Program) std.mem.Allocator
 
     for (old_nodes, 0..) |node, old_idx| {
         const out_idx: ast.NodeIdx = switch (node) {
-            .const_f32, .const_i32, .load_clip, .load_rel, .load_prop, .coord_x, .coord_y, .frame_n, .plane_width, .plane_height, .arg_extrema, .arg_sort_elem => blk: {
+            .const_f32, .const_i32, .load_clip, .load_rel, .load_prop, .load_builtin, .coord_x, .coord_y, .frame_n, .plane_width, .plane_height, .arg_extrema, .arg_sort_elem => blk: {
                 const idx: ast.NodeIdx = @intCast(new_nodes.items.len);
                 try new_nodes.append(allocator, node);
                 break :blk idx;

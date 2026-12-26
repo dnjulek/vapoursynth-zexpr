@@ -14,6 +14,9 @@ pub const ParseOptions = struct {
     opt_int: bool = false,
     /// Optional built-in resolution context for compile-time literal emission in `Expr` (D6).
     builtin_ctx: ?*const builtins_mod.ResolveContext = null,
+    /// When true with `builtin_ctx`, emit typed `.load_builtin` nodes for `_Range`-dependent integer
+    /// built-ins (`plane_min`/`plane_max`) so a single GPU pipeline handles per-frame `_Range` changes.
+    dynamic_range_builtins: bool = false,
 };
 
 pub const ParseError = token.TokenError || builtins_mod.ResolveError || std.mem.Allocator.Error || error{
@@ -69,10 +72,16 @@ pub fn parse(allocator: std.mem.Allocator, source: []const u8, opts: ParseOption
                     .clip => |cid| if (cid >= opts.num_clips) return error.ClipOutOfRange,
                     .dst => {},
                 }
-                _ = try prog.internBuiltin(allocator, spec);
+                const bi = try prog.internBuiltin(allocator, spec);
                 if (opts.builtin_ctx) |ctx| {
                     const val = try builtins_mod.resolveOne(spec, ctx.src_metas, ctx.dst_meta);
-                    const node: ast.Node = if (ctx.opt_int and val.i32_val != null)
+                    const meta = switch (spec.target) {
+                        .clip => |cid| ctx.src_metas[cid],
+                        .dst => ctx.dst_meta,
+                    };
+                    const node: ast.Node = if (opts.dynamic_range_builtins and builtins_mod.isRangeKind(spec.kind) and !meta.is_float)
+                        .{ .load_builtin = .{ .builtin_idx = bi, .is_i32 = ctx.opt_int and val.i32_val != null } }
+                    else if (ctx.opt_int and val.i32_val != null)
                         .{ .const_i32 = val.i32_val.? }
                     else
                         .{ .const_f32 = val.f32Val() };
