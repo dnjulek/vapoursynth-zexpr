@@ -152,3 +152,46 @@ def test_wide_2d_rotate_gathers_all_formats(core: vs.Core, fmt: vs.PresetVideoFo
         # opt=0 GRAY32 loads signed i32 -> f32 and clamps to [0, 2147483520].
         expected = np.clip(np.rint(np.clip(expected.view(np.int32).astype(np.float32), 0.0, 2147483520.0)), 0, 2147483520).astype(np.uint32)
     np.testing.assert_array_equal(got, expected)
+
+
+def test_dense_f32_stencil_corners_first_binomial_no_double_fold(core: vs.Core) -> None:
+    """Regression test: high-pressure f32 stencil where pass-1 folds a single-use tap and pass-2 remats the rest."""
+    src = make_clip(core, width=256, height=64, fmt=vs.GRAYS, length=1, seed=515)
+    arr = plane_array(src.get_frame(0), 0)
+
+    # 5x5 binomial weights [1, 4, 6, 4, 1]^T * [1, 4, 6, 4, 1] / 256 written corners-first with
+    # individual weights on >= 13 taps (keeping >12 f32 loads unfolded by pass-1 so pass-2 remat
+    # activates) plus plain tap-pair adds where one tap is single-use (pass-1 folded) and the other
+    # is multi-use (pass-2 remat candidate).
+    w1d = [1, 4, 6, 4, 1]
+    coords_and_w = []
+    # Corners first (plain unweighted pair adds), then remaining weighted taps.
+    corners = [(-2, -2), (2, -2), (-2, 2), (2, 2)]
+    others = [(dx, dy, w1d[dx + 2] * w1d[dy + 2]) for dy in range(-2, 3) for dx in range(-2, 3) if (dx, dy) not in corners]
+
+    toks = ["x[-2,-2]:c", "x[2,-2]:c", "+", "x[-2,2]:c", "+", "x[2,2]:c", "+"]
+    for dx, dy, w in others:
+        tap = "x" if (dx == 0 and dy == 0) else f"x[{dx},{dy}]:c"
+        toks.extend([tap, str(w), "*", "+"])
+        coords_and_w.append((dx, dy, w))
+    # Re-use corner (-2,-2) so it has use_count=2 (unfolded by pass-1, remat candidate in pass-2)
+    # while (2,-2) has use_count=1 (folded by pass-1 into the first `+`).
+    toks.extend(["x[-2,-2]:c", "0.5", "*", "+", "256", "/"])
+    expr = " ".join(toks)
+    got = plane_array(core.zexpr.Expr([src], [expr], boundary=0).get_frame(0), 0)
+
+    # Independent NumPy reference in float32.
+    h, w = arr.shape
+    yy, xx = np.mgrid[0:h, 0:w]
+
+    def sample(dx: int, dy: int) -> np.ndarray:
+        return arr[np.clip(yy + dy, 0, h - 1), np.clip(xx + dx, 0, w - 1)]
+
+    acc = (sample(-2, -2) + sample(2, -2)).astype(np.float32)
+    acc = (acc + sample(-2, 2)).astype(np.float32)
+    acc = (acc + sample(2, 2)).astype(np.float32)
+    for dx, dy, weight in coords_and_w:
+        acc = (acc + (sample(dx, dy) * np.float32(weight)).astype(np.float32)).astype(np.float32)
+    acc = (acc + (sample(-2, -2) * np.float32(0.5)).astype(np.float32)).astype(np.float32)
+    expected = (acc / np.float32(256.0)).astype(np.float32)
+    np.testing.assert_allclose(got, expected, rtol=0.0, atol=1e-5)

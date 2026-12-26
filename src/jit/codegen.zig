@@ -2072,7 +2072,8 @@ fn evalDagVectors(
                                 can_remat[bin.a] = false;
                             }
                             // Never fold both operands of a single binary op simultaneously.
-                            if (can_remat[bin.a] and can_remat[bin.b]) {
+                            if (folded_load[bin.a]) can_remat[bin.b] = false;
+                            if (can_remat[bin.a] and (can_remat[bin.b] or folded_load[bin.b])) {
                                 can_remat[bin.a] = false;
                             }
                         }
@@ -2080,11 +2081,14 @@ fn evalDagVectors(
                     .ternary => |t| {
                         can_remat[t.c] = false;
                         const ok_fma = info.value_types.items[idx] == .f32 and (t.op == .fmadd or t.op == .fnmadd);
-                        if (!ok_fma or t.a == t.b or t.a == t.c or t.b == t.c) {
+                        if (!ok_fma or t.a == t.b or t.a == t.c or t.b == t.c or folded_load[t.c]) {
                             can_remat[t.a] = false;
                             can_remat[t.b] = false;
-                        } else if (can_remat[t.a] and can_remat[t.b]) {
-                            can_remat[t.a] = false;
+                        } else {
+                            if (folded_load[t.a]) can_remat[t.b] = false;
+                            if (can_remat[t.a] and (can_remat[t.b] or folded_load[t.b])) {
+                                can_remat[t.a] = false;
+                            }
                         }
                     },
                     else => {},
