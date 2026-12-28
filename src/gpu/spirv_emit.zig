@@ -291,7 +291,6 @@ const Glsl = struct {
     const round_even: u32 = 2;
     const trunc: u32 = 3;
     const f_abs: u32 = 4;
-    const s_abs: u32 = 5;
     const floor: u32 = 8;
     const ceil: u32 = 9;
     const sqrt: u32 = 31;
@@ -1186,7 +1185,7 @@ const Builder = struct {
         return self.op1(Op.bitcast, self.t_u32, clamped_i32);
     }
 
-    fn emitSampleStore(self: *Builder, dst_ptr_blk: u32, dst_idx_u32: u32, val_id: u32, val_ty: analysis_mod.ValueType, dst_fmt: ast.SampleFormat) !void {
+    fn emitSampleStore(self: *Builder, dst_ptr_blk: u32, dst_idx_u32: u32, val_id: u32, val_ty: analysis_mod.ValueType, dst_fmt: ast.SampleFormat, opt_int: bool) !void {
         const kind = bufKindForFmt(dst_fmt);
         const bt = try self.initBufTypes(kind);
         const ep = self.fresh();
@@ -1204,7 +1203,9 @@ const Builder = struct {
             }
             break :blk fv;
         } else if (dst_fmt.bits_per_sample == 32) blk: {
-            if (val_ty == .i32) break :blk val_id;
+            if (val_ty == .i32) {
+                break :blk if (opt_int) val_id else try self.glsl2(Glsl.s_max, self.t_i32, val_id, try self.constI32(0));
+            }
             const peak_f = try self.constF32(dst_fmt.peakF32());
             const t = try self.minX86(val_id, peak_f);
             const c = try self.maxX86(t, try self.constF32(0.0));
@@ -1340,7 +1341,17 @@ const Builder = struct {
                         if (ta == .i32) {
                             break :blk switch (u.op) {
                                 .neg => try self.op1(Op.s_negate, self.t_i32, va),
-                                .abs => try self.glsl1(Glsl.s_abs, self.t_i32, va),
+                                // `SAbs` of a negated/offset 0/1 select followed by int->float is miscompiled by NVIDIA drivers.
+                                .abs => abs_blk: {
+                                    const m = try self.op3(
+                                        Op.select,
+                                        self.t_i32,
+                                        try self.op2(Op.s_less_than, self.t_bool, va, try self.constI32(0)),
+                                        try self.constI32(-1),
+                                        try self.constI32(0),
+                                    );
+                                    break :abs_blk try self.op2(Op.i_sub, self.t_i32, try self.op2(Op.bitwise_xor, self.t_i32, va, m), m);
+                                },
                                 .sgn => b2: {
                                     const pos = try self.op3(Op.select, self.t_i32, try self.op2(Op.s_greater_than, self.t_bool, va, try self.constI32(0)), try self.constI32(1), try self.constI32(0));
                                     const neg = try self.op3(Op.select, self.t_i32, try self.op2(Op.s_less_than, self.t_bool, va, try self.constI32(0)), try self.constI32(1), try self.constI32(0));
@@ -1981,11 +1992,12 @@ pub fn emitSpirv(
         try Builder.emit(&b.body, allocator, Op.label, &.{fast_lbl});
         const x0_i32 = try b.op1(Op.bitcast, b.t_i32, x0_u32);
 
-        // Determine per-clip output type (same across all load_clip nodes for a clip).
+        // Determine per-clip output type from the actual load_clip nodes.
         const clip_load_tys = try allocator.alloc(analysis_mod.ValueType, key.src_fmts.len);
         defer allocator.free(clip_load_tys);
-        for (key.src_fmts, 0..) |sf, ci| {
-            clip_load_tys[ci] = if (key.opt_int and !sf.is_float) .i32 else .f32;
+        @memset(clip_load_tys, .f32);
+        for (key.nodes, key.value_types) |node, vt| {
+            if (node == .load_clip) clip_load_tys[node.load_clip] = vt;
         }
         const lane_clip_vals = try allocator.alloc([4]u32, key.src_fmts.len);
         defer allocator.free(lane_clip_vals);
@@ -2022,7 +2034,7 @@ pub fn emitSpirv(
             const xk_i = try b.op1(Op.bitcast, b.t_i32, xk_u);
             const r_val = try b.emitDagEval(key, xk_i, gy_i32, width_i32, height_i32, clip_ptrs, clip_strides, uniform_ids, null, null);
             const didx = try b.op2(Op.i_add, b.t_u32, row_base, xk_u);
-            try b.emitSampleStore(dst_ptr, didx, r_val, key.value_types[key.root], key.dst_fmt);
+            try b.emitSampleStore(dst_ptr, didx, r_val, key.value_types[key.root], key.dst_fmt, key.opt_int);
             if (lane > 0) {
                 try Builder.emit(&b.body, allocator, Op.branch, &.{t_end});
                 try Builder.emit(&b.body, allocator, Op.label, &.{t_end});
@@ -2048,7 +2060,7 @@ pub fn emitSpirv(
         const gx_i32 = try b.op1(Op.bitcast, b.t_i32, gx_u32);
         const root_val = try b.emitDagEval(key, gx_i32, gy_i32, width_i32, height_i32, clip_ptrs, clip_strides, uniform_ids, null, smem_ctx);
         const dst_idx = try b.op2(Op.i_add, b.t_u32, try b.op2(Op.i_mul, b.t_u32, gy_u32, dst_stride), gx_u32);
-        try b.emitSampleStore(dst_ptr, dst_idx, root_val, key.value_types[key.root], key.dst_fmt);
+        try b.emitSampleStore(dst_ptr, dst_idx, root_val, key.value_types[key.root], key.dst_fmt, key.opt_int);
 
         try Builder.emit(&b.body, allocator, Op.branch, &.{merge_lbl});
         try Builder.emit(&b.body, allocator, Op.label, &.{merge_lbl});

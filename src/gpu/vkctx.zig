@@ -197,7 +197,10 @@ pub const VkCtx = struct {
             return null;
         }
         if (written < blob.len) {
-            return allocator.realloc(blob, written) catch blob[0..written];
+            return allocator.realloc(blob, written) catch {
+                allocator.free(blob);
+                return null;
+            };
         }
         return blob;
     }
@@ -243,20 +246,20 @@ pub const VkCtx = struct {
     }
 };
 
-var registry_mutex: std.atomic.Mutex = .unlocked;
+var registry_mutex: std.Io.Mutex = .init;
 var registry: std.AutoHashMapUnmanaged(*vs.Core, *VkCtx) = .empty;
 var saved_cache: SavedPipelineCache = .{};
 
 fn lockRegistry() void {
-    while (!registry_mutex.tryLock()) std.atomic.spinLoopHint();
+    std.Io.Threaded.mutexLockUncancelable(&registry_mutex);
 }
 
 fn unlockRegistry() void {
-    registry_mutex.unlock();
+    std.Io.Threaded.mutexUnlock(&registry_mutex);
 }
 
 pub fn shutdownSavedCache() void {
-    lockRegistry();
+    if (!registry_mutex.tryLock()) return;
     defer unlockRegistry();
     saved_cache.deinit();
 }

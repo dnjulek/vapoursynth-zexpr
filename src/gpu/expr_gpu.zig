@@ -183,6 +183,29 @@ fn gpuExprGetFrame(
             const wg_x: u32 = 32;
             const wg_y: u32 = 8;
 
+            // Allocate a single combined overflow table per frame when any plane exceeds push constants.
+            var total_table_bytes: u64 = 0;
+            var plane_table_off: [max_planes]u64 = .{ 0, 0, 0 };
+            for (0..d.num_planes) |p| {
+                const comp = switch (d.planes[p]) {
+                    .copy => continue,
+                    .compute => |*c| c,
+                };
+                if (!comp.abi.inline_payload) {
+                    plane_table_off[p] = total_table_bytes;
+                    total_table_bytes += comp.abi.table_bytes;
+                }
+            }
+            var shared_tbl: ?vkutil.HostScratch = null;
+            if (total_table_bytes > 0) {
+                const tbl = vkutil.HostScratch.create(d.ctx, total_table_bytes, &errbuf) catch {
+                    common.setFilterErrorFmt(zapi, "Expr", "failed to allocate GPU uniform table: {s}", .{vkutil.errText(&errbuf)});
+                    return null;
+                };
+                rec.usesBuffer(tbl.handle);
+                shared_tbl = tbl;
+            }
+
             for (0..d.num_planes) |p| {
                 const comp = switch (d.planes[p]) {
                     .copy => continue,
@@ -274,12 +297,9 @@ fn gpuExprGetFrame(
                         writeLeU32(&push_buf, abi.uniformOffset(ui), w);
                     }
                 } else {
-                    const tbl = vkutil.HostScratch.create(d.ctx, abi.table_bytes, &errbuf) catch {
-                        common.setFilterErrorFmt(zapi, "Expr", "failed to allocate GPU uniform table: {s}", .{vkutil.errText(&errbuf)});
-                        return null;
-                    };
-                    rec.usesBuffer(tbl.handle);
-                    const tbl_slice = tbl.mapped[0..abi.table_bytes];
+                    const tbl = shared_tbl.?;
+                    const off: usize = @intCast(plane_table_off[p]);
+                    const tbl_slice = tbl.mapped[off..][0..abi.table_bytes];
                     @memset(tbl_slice, 0);
                     for (comp.plan.used_clips, 0..) |orig_cid, ci| {
                         const sf = src_frames[orig_cid].?;
@@ -292,7 +312,7 @@ fn gpuExprGetFrame(
                     for (unif_words, 0..) |w, ui| {
                         writeLeU32(tbl_slice, abi.uniformOffset(ui), w);
                     }
-                    writeLeU64(&push_buf, 24, tbl.addr);
+                    writeLeU64(&push_buf, 24, tbl.addr + plane_table_off[p]);
                 }
 
                 d.ctx.dev.cmdBindPipeline(rec.cmd, .compute, comp.entry.pipeline);
@@ -466,8 +486,8 @@ pub fn createGpu(
             plan.key.vec_width = 4;
         }
 
-        const entry = ctx.pipeline_cache.acquire(ctx, &plan.key, emit_opts) catch {
-            return common.fail(map_out, "Expr", "failed to compile GPU shader for plane {d}", .{p});
+        const entry = ctx.pipeline_cache.acquire(ctx, &plan.key, emit_opts) catch |err| {
+            return common.fail(map_out, "Expr", "failed to compile GPU shader for plane {d} ({s})", .{ p, @errorName(err) });
         };
         errdefer ctx.pipeline_cache.release(entry);
 

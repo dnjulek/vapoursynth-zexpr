@@ -218,6 +218,13 @@ def test_gpu_exact_corner_semantics(core: vs.Core):
     non_nan = ~np.isnan(cp[0])
     assert np.array_equal(cp[0][non_nan].view(np.uint32), gp[0][non_nan].view(np.uint32))
 
+    # 5. Unvalidated out-of-range 9..15-bit samples (e.g. GRAY10 holding 65535) must not overflow i32 narrowing.
+    oor10 = np.full((16, 16), 65535, dtype=np.uint16)
+    c_oor10 = _make_clip(core, oor10, vs.GRAY10)
+    for dst_fmt in (vs.GRAYS, vs.GRAY16):
+        cp, gp = _eval_pair(core, [c_oor10], ["x dup *"], format=dst_fmt)
+        assert np.array_equal(cp[0], gp[0]), f"GRAY10 OOR overflow for dst_fmt={dst_fmt}"
+
 
 def test_gpu_opt1_integer_wrapping(core: vs.Core):
     for fmt in (vs.GRAY8, vs.GRAY16, vs.GRAY32):
@@ -237,6 +244,14 @@ def test_gpu_opt1_integer_wrapping(core: vs.Core):
                     assert np.max(np.abs(cp[0].astype(np.int32) - gp[0].astype(np.int32))) <= 1
             else:
                 assert np.array_equal(cp[0], gp[0]), f"opt=1 mismatch fmt={fmt} expr={ex}"
+
+    # Regression test: opt=1 integer abs of negated/shifted comparison to float output (NVIDIA SAbs miscompile).
+    c8_0 = _make_noise_clip(core, vs.GRAY8, 64, 48, length=1, seed=33)
+    c8_1 = _make_noise_clip(core, vs.GRAY8, 64, 48, length=1, seed=34)
+    for ex in ("x y > neg abs", "x y = 1 - abs"):
+        for dst_fmt in (vs.GRAYS, vs.GRAYH, vs.GRAY16):
+            cp, gp = _eval_pair(core, [c8_0, c8_1], [ex], format=dst_fmt, opt=1)
+            assert np.array_equal(cp[0], gp[0]), f"opt=1 cmp abs mismatch expr={ex} dst={dst_fmt}"
 
 
 def test_gpu_transcendentals_parity(core: vs.Core):

@@ -345,6 +345,181 @@ fn isTrivialInlineI32(v: i32) bool {
     return v == 0 or v == 1 or v == -1;
 }
 
+const max_exact_f32_int: i64 = 16_777_216; // 2^24: every integer in [-2^24, 2^24] is exact in f32
+
+const ExactRange = struct {
+    lo: i64,
+    hi: i64,
+};
+
+fn narrowExactIntSubgraphs(
+    allocator: std.mem.Allocator,
+    nodes: []GpuNode,
+    types: []analysis_mod.ValueType,
+    root: u32,
+    src_fmts: []const ast.SampleFormat,
+    dst_fmt: ast.SampleFormat,
+) std.mem.Allocator.Error!void {
+    const n = nodes.len;
+    const ranges = try allocator.alloc(?ExactRange, n);
+    defer allocator.free(ranges);
+    @memset(ranges, null);
+
+    // Pass 1: forward exact integer range propagation (never NaN, never Inf, never -0.0).
+    // Use the full u8/u16 container bound (255 / 65535) so unvalidated out-of-range 9..15-bit
+    // samples can never overflow i32.
+    for (nodes, 0..) |node, i| {
+        ranges[i] = switch (node) {
+            .load_clip => |ci| blk: {
+                const sf = src_fmts[ci];
+                break :blk if (!sf.is_float and sf.bits_per_sample <= 16)
+                    .{ .lo = 0, .hi = if (sf.bits_per_sample <= 8) 255 else 65535 }
+                else
+                    null;
+            },
+            .load_rel => |r| blk: {
+                const sf = src_fmts[r.clip];
+                break :blk if (!sf.is_float and sf.bits_per_sample <= 16)
+                    .{ .lo = 0, .hi = if (sf.bits_per_sample <= 8) 255 else 65535 }
+                else
+                    null;
+            },
+            .load_abs => |la| blk: {
+                const sf = src_fmts[la.clip];
+                break :blk if (!sf.is_float and sf.bits_per_sample <= 16)
+                    .{ .lo = 0, .hi = if (sf.bits_per_sample <= 8) 255 else 65535 }
+                else
+                    null;
+            },
+            .const_f32 => |v| blk: {
+                const bits: u32 = @bitCast(v);
+                if (bits == 0x8000_0000) break :blk null; // preserve -0.0
+                if (!std.math.isFinite(v) or @trunc(v) != v) break :blk null;
+                if (v < -@as(f32, @floatFromInt(max_exact_f32_int)) or v > @as(f32, @floatFromInt(max_exact_f32_int))) break :blk null;
+                const iv: i64 = @intFromFloat(v);
+                break :blk .{ .lo = iv, .hi = iv };
+            },
+            .const_i32 => |v| if (v >= -max_exact_f32_int and v <= max_exact_f32_int)
+                .{ .lo = v, .hi = v }
+            else
+                null,
+            .unary => |u| switch (u.op) {
+                .abs => if (ranges[u.a]) |ra| blk: {
+                    const m: i64 = @intCast(@max(@abs(ra.lo), @abs(ra.hi)));
+                    break :blk if (m <= max_exact_f32_int) .{ .lo = 0, .hi = m } else null;
+                } else null,
+                else => null,
+            },
+            .binary => |b| blk: {
+                const ra = ranges[b.a] orelse break :blk null;
+                const rb = ranges[b.b] orelse break :blk null;
+                break :blk switch (b.op) {
+                    .min => .{ .lo = @min(ra.lo, rb.lo), .hi = @min(ra.hi, rb.hi) },
+                    .max => .{ .lo = @max(ra.lo, rb.lo), .hi = @max(ra.hi, rb.hi) },
+                    .add => b2: {
+                        const lo = ra.lo + rb.lo;
+                        const hi = ra.hi + rb.hi;
+                        break :b2 if (lo >= -max_exact_f32_int and hi <= max_exact_f32_int) .{ .lo = lo, .hi = hi } else null;
+                    },
+                    .sub => b2: {
+                        const lo = ra.lo - rb.hi;
+                        const hi = ra.hi - rb.lo;
+                        break :b2 if (lo >= -max_exact_f32_int and hi <= max_exact_f32_int) .{ .lo = lo, .hi = hi } else null;
+                    },
+                    // Require non-negative operands for mul so `(-1) * 0` can never diverge on -0.0.
+                    .mul => b2: {
+                        if (ra.lo < 0 or rb.lo < 0) break :b2 null;
+                        const hi = std.math.mul(i64, ra.hi, rb.hi) catch break :b2 null;
+                        break :b2 if (hi <= max_exact_f32_int) .{ .lo = ra.lo * rb.lo, .hi = hi } else null;
+                    },
+                    else => null,
+                };
+            },
+            .ternary => |t| switch (t.op) {
+                .select => blk: {
+                    const rb = ranges[t.b] orelse break :blk null;
+                    const rc = ranges[t.c] orelse break :blk null;
+                    break :blk .{ .lo = @min(rb.lo, rc.lo), .hi = @max(rb.hi, rc.hi) };
+                },
+                else => null,
+            },
+            else => null,
+        };
+    }
+
+    // Pass 2: mark integer-beneficial roots and propagate backward to their value inputs.
+    const want_i32 = try allocator.alloc(bool, n);
+    defer allocator.free(want_i32);
+    @memset(want_i32, false);
+
+    for (nodes, 0..) |node, i| {
+        if (ranges[i] == null) continue;
+        const beneficial = switch (node) {
+            .unary, .binary, .ternary => true,
+            else => i == root and !dst_fmt.is_float,
+        };
+        if (beneficial) want_i32[i] = true;
+    }
+
+    {
+        var i: usize = n;
+        while (i > 0) {
+            i -= 1;
+            if (!want_i32[i]) continue;
+            switch (nodes[i]) {
+                .unary => |u| want_i32[u.a] = true,
+                .binary => |b| {
+                    want_i32[b.a] = true;
+                    want_i32[b.b] = true;
+                },
+                .ternary => |t| {
+                    want_i32[t.b] = true;
+                    want_i32[t.c] = true;
+                },
+                else => {},
+            }
+        }
+    }
+
+    // Keep all direct/relative loads of a clip uniform in type for vec4 & smem_tile.
+    const clip_wants_i32 = try allocator.alloc(bool, src_fmts.len);
+    defer allocator.free(clip_wants_i32);
+    @memset(clip_wants_i32, false);
+    for (nodes, 0..) |node, i| {
+        if (!want_i32[i]) continue;
+        switch (node) {
+            .load_clip => |ci| clip_wants_i32[ci] = true,
+            .load_rel => |r| clip_wants_i32[r.clip] = true,
+            else => {},
+        }
+    }
+    for (nodes, 0..) |node, i| {
+        if (ranges[i] == null) continue;
+        switch (node) {
+            .load_clip => |ci| if (clip_wants_i32[ci]) {
+                want_i32[i] = true;
+            },
+            .load_rel => |r| if (clip_wants_i32[r.clip]) {
+                want_i32[i] = true;
+            },
+            else => {},
+        }
+    }
+
+    // Pass 3: apply narrowed i32 types.
+    for (nodes, 0..) |*node, i| {
+        if (!want_i32[i]) continue;
+        types[i] = .i32;
+        switch (node.*) {
+            .const_f32 => |fv| {
+                const iv: i32 = @intFromFloat(fv);
+                node.* = .{ .const_i32 = iv };
+            },
+            else => {},
+        }
+    }
+}
+
 /// Build a canonical `GpuPlan` from a lowered and optimized `ast.Program`.
 pub fn buildPlan(
     allocator: std.mem.Allocator,
@@ -606,6 +781,13 @@ pub fn buildPlan(
 
     const gpu_root = gpu_map[prog.root];
 
+    // 5b. For `opt=0`, keep subgraphs proven to be exact integers in [-2^24, 2^24] (never NaN or
+    // `-0.0`, e.g. `u8`/`u16` `min`/`max`/`sortN`/stencil arithmetic) in `i32` so the GPU uses
+    // single-instruction `SMin`/`SMax` (`IMNMX`) and skips redundant int<->float conversions.
+    if (!prog.opt_int) {
+        try narrowExactIntSubgraphs(allocator, gpu_nodes.items, gpu_types.items, gpu_root, used_fmts_list.items, dst_fmt);
+    }
+
     // 6. Compute peak live SSA value count across topological order.
     const rem_uses = try allocator.alloc(u32, gpu_nodes.items.len);
     defer allocator.free(rem_uses);
@@ -746,4 +928,31 @@ test "GpuPlan hoists per-frame subexpressions and canonicalizes constants" {
 
     try std.testing.expectEqual(ga.key.hash(), gb.key.hash());
     try std.testing.expect(ga.key.eql(&gb.key));
+
+    // 3. opt=0 u16 median3x3 narrows completely to i32 (1-instruction SMin/SMax), while `x neg` stays f32.
+    var pm = try parser.parse(
+        alloc,
+        "x[-1,-1] x[0,-1] x[1,-1] x[-1,0] x x[1,0] x[-1,1] x[0,1] x[1,1] sort9 drop4 swap4 drop4",
+        .{ .mode = .expr, .num_clips = 1 },
+    );
+    defer pm.deinit(alloc);
+    try lower_mod.lower(alloc, &pm, gpu_profile);
+    try optimize_mod.optimize(alloc, &pm, gpu_profile, .{ .enable_value_changing = true, .enable_fma = true });
+    var am = try analysis_mod.analyze(alloc, &pm, &fmts, fmts[0], 64, 64, .{});
+    defer am.deinit(alloc);
+    var gm = try buildPlan(alloc, &pm, &am, &fmts, fmts[0]);
+    defer gm.deinit(alloc);
+    for (gm.key.value_types) |vt| {
+        try std.testing.expectEqual(analysis_mod.ValueType.i32, vt);
+    }
+
+    var pn = try parser.parse(alloc, "x neg", .{ .mode = .expr, .num_clips = 1 });
+    defer pn.deinit(alloc);
+    try lower_mod.lower(alloc, &pn, gpu_profile);
+    try optimize_mod.optimize(alloc, &pn, gpu_profile, .{ .enable_value_changing = true, .enable_fma = true });
+    var an = try analysis_mod.analyze(alloc, &pn, &fmts, .{ .is_float = true, .bits_per_sample = 32 }, 64, 64, .{});
+    defer an.deinit(alloc);
+    var gn = try buildPlan(alloc, &pn, &an, &fmts, .{ .is_float = true, .bits_per_sample = 32 });
+    defer gn.deinit(alloc);
+    try std.testing.expectEqual(analysis_mod.ValueType.f32, gn.key.value_types[gn.key.root]);
 }
