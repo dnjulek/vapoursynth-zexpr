@@ -58,6 +58,7 @@ pub const TokenKind = union(enum) {
     plane_height,
     pi,
     builtin_const: builtins.BuiltinSpec,
+    scale_op: builtins.ScaleSpec,
 };
 
 pub const Token = struct {
@@ -113,10 +114,15 @@ pub fn classify(text: []const u8) TokenError!TokenKind {
         return try parseBracketAccess(text, lbrack);
     }
 
-    // 7. Scoped built-in constant: `<clip>:<const>` or `dst:<const>` (checked after `[` so `:c`/`:m` stay spatial).
+    // 7. Colon-scoped tokens (checked after `[` so `:c`/`:m` stay spatial):
+    //    - Scaling operators: `scale_delta:<in>[:<out>]`, `scale_value:<in>[:<out>]`, `scale_mask:<in>[:<out>]`
+    //    - Scoped built-in constants: `<clip>:<const>` or `dst:<const>`
     if (std.mem.findScalar(u8, text, ':')) |colon| {
         const left = text[0..colon];
         const right = text[colon + 1 ..];
+        if (matchScaleMode(left)) |mode| {
+            return .{ .scale_op = try parseScaleSpec(mode, right) };
+        }
         const target: builtins.BuiltinTarget = if (std.mem.eql(u8, left, "dst"))
             .dst
         else if (parseClipPrefix(left)) |clip|
@@ -124,7 +130,7 @@ pub fn classify(text: []const u8) TokenError!TokenKind {
         else
             return error.InvalidToken;
         const kind = builtins.matchKind(right) orelse return error.InvalidToken;
-        return .{ .builtin_const = .{ .target = target, .kind = kind } };
+        return .{ .builtin_const = .{ .scalar = .{ .target = target, .kind = kind } } };
     }
 
     // 8. Plain clip reference: `x`, `y`, `z`, `a`..`w`, `srcN`.
@@ -295,15 +301,66 @@ fn matchKeyword(s: []const u8) ?TokenKind {
         .{ "pi", TokenKind.pi },
         .{ "width", TokenKind.plane_width },
         .{ "height", TokenKind.plane_height },
-        .{ "range_min", TokenKind{ .builtin_const = .{ .target = .{ .clip = 0 }, .kind = .range_min } } },
-        .{ "range_max", TokenKind{ .builtin_const = .{ .target = .{ .clip = 0 }, .kind = .range_max } } },
-        .{ "range_size", TokenKind{ .builtin_const = .{ .target = .{ .clip = 0 }, .kind = .range_size } } },
-        .{ "mask_max", TokenKind{ .builtin_const = .{ .target = .{ .clip = 0 }, .kind = .mask_max } } },
-        .{ "neutral", TokenKind{ .builtin_const = .{ .target = .{ .clip = 0 }, .kind = .neutral } } },
-        .{ "plane_min", TokenKind{ .builtin_const = .{ .target = .{ .clip = 0 }, .kind = .plane_min } } },
-        .{ "plane_max", TokenKind{ .builtin_const = .{ .target = .{ .clip = 0 }, .kind = .plane_max } } },
+        .{ "range_min", TokenKind{ .builtin_const = .{ .scalar = .{ .target = .{ .clip = 0 }, .kind = .range_min } } } },
+        .{ "range_max", TokenKind{ .builtin_const = .{ .scalar = .{ .target = .{ .clip = 0 }, .kind = .range_max } } } },
+        .{ "range_size", TokenKind{ .builtin_const = .{ .scalar = .{ .target = .{ .clip = 0 }, .kind = .range_size } } } },
+        .{ "mask_max", TokenKind{ .builtin_const = .{ .scalar = .{ .target = .{ .clip = 0 }, .kind = .mask_max } } } },
+        .{ "neutral", TokenKind{ .builtin_const = .{ .scalar = .{ .target = .{ .clip = 0 }, .kind = .neutral } } } },
+        .{ "plane_min", TokenKind{ .builtin_const = .{ .scalar = .{ .target = .{ .clip = 0 }, .kind = .plane_min } } } },
+        .{ "plane_max", TokenKind{ .builtin_const = .{ .scalar = .{ .target = .{ .clip = 0 }, .kind = .plane_max } } } },
     });
     return map.get(s);
+}
+
+fn matchScaleMode(s: []const u8) ?builtins.ScaleMode {
+    if (std.mem.eql(u8, s, "scale_delta")) return .delta;
+    if (std.mem.eql(u8, s, "scale_value")) return .value;
+    if (std.mem.eql(u8, s, "scale_mask")) return .mask;
+    return null;
+}
+
+fn parseScaleEndpoint(s: []const u8, mode: builtins.ScaleMode) ?builtins.ScaleEndpoint {
+    if (s.len == 0) return null;
+    if (std.mem.eql(u8, s, "dst")) return .dst;
+    if (std.mem.eql(u8, s, "32")) return .fixed_float;
+    if (parseClipPrefix(s)) |clip| return .{ .clip = clip };
+
+    // Fixed integer depth `8`..`16`, optionally suffixed with `l` (limited) or `f` (full).
+    var digits = s;
+    var range: builtins.RangeOverride = .inherit;
+    const last = s[s.len - 1];
+    if (last == 'l' or last == 'f') {
+        // `scale_mask` is always full range; reject explicit range suffixes instead of ignoring them.
+        if (mode == .mask) return null;
+        range = if (last == 'l') .limited else .full;
+        digits = s[0 .. s.len - 1];
+    }
+    if (digits.len == 0 or digits.len > 2) return null;
+    if (digits.len == 2 and digits[0] == '0') return null;
+    for (digits) |ch| {
+        if (!std.ascii.isDigit(ch)) return null;
+    }
+    const bits = std.fmt.parseInt(u8, digits, 10) catch return null;
+    if (bits < 8 or bits > 16) return null;
+    return .{ .fixed_int = .{ .bits = bits, .range = range } };
+}
+
+fn parseScaleSpec(mode: builtins.ScaleMode, right: []const u8) TokenError!builtins.ScaleSpec {
+    if (right.len == 0) return error.InvalidToken;
+    var in_str = right;
+    var out_str: ?[]const u8 = null;
+    if (std.mem.findScalar(u8, right, ':')) |c2| {
+        in_str = right[0..c2];
+        const rest = right[c2 + 1 ..];
+        if (rest.len == 0 or std.mem.findScalar(u8, rest, ':') != null) return error.InvalidToken;
+        out_str = rest;
+    }
+    const in_ep = parseScaleEndpoint(in_str, mode) orelse return error.InvalidToken;
+    const out_ep: builtins.ScaleEndpoint = if (out_str) |os|
+        parseScaleEndpoint(os, mode) orelse return error.InvalidToken
+    else
+        .{ .clip = 0 };
+    return .{ .mode = mode, .in_ep = in_ep, .out_ep = out_ep };
 }
 
 fn parseStackOp(s: []const u8) TokenError!?TokenKind {
@@ -550,16 +607,16 @@ test "clip, spatial, prop, var, and stack token classification" {
     try std.testing.expectError(error.InvalidToken, classify("polyval1_0"));
 
     // Built-in constants (bare, scoped clip, dst) and non-collision with vars/props/spatial.
-    try std.testing.expectEqual(TokenKind{ .builtin_const = .{ .target = .{ .clip = 0 }, .kind = .neutral } }, try classify("neutral"));
-    try std.testing.expectEqual(TokenKind{ .builtin_const = .{ .target = .{ .clip = 0 }, .kind = .range_min } }, try classify("range_min"));
-    try std.testing.expectEqual(TokenKind{ .builtin_const = .{ .target = .{ .clip = 0 }, .kind = .range_max } }, try classify("range_max"));
-    try std.testing.expectEqual(TokenKind{ .builtin_const = .{ .target = .{ .clip = 0 }, .kind = .range_size } }, try classify("range_size"));
-    try std.testing.expectEqual(TokenKind{ .builtin_const = .{ .target = .{ .clip = 0 }, .kind = .mask_max } }, try classify("mask_max"));
-    try std.testing.expectEqual(TokenKind{ .builtin_const = .{ .target = .{ .clip = 0 }, .kind = .plane_min } }, try classify("plane_min"));
-    try std.testing.expectEqual(TokenKind{ .builtin_const = .{ .target = .{ .clip = 0 }, .kind = .plane_max } }, try classify("plane_max"));
-    try std.testing.expectEqual(TokenKind{ .builtin_const = .{ .target = .{ .clip = 1 }, .kind = .mask_max } }, try classify("y:mask_max"));
-    try std.testing.expectEqual(TokenKind{ .builtin_const = .{ .target = .{ .clip = 26 }, .kind = .range_max } }, try classify("src26:range_max"));
-    try std.testing.expectEqual(TokenKind{ .builtin_const = .{ .target = .dst, .kind = .plane_max } }, try classify("dst:plane_max"));
+    try std.testing.expectEqual(TokenKind{ .builtin_const = .{ .scalar = .{ .target = .{ .clip = 0 }, .kind = .neutral } } }, try classify("neutral"));
+    try std.testing.expectEqual(TokenKind{ .builtin_const = .{ .scalar = .{ .target = .{ .clip = 0 }, .kind = .range_min } } }, try classify("range_min"));
+    try std.testing.expectEqual(TokenKind{ .builtin_const = .{ .scalar = .{ .target = .{ .clip = 0 }, .kind = .range_max } } }, try classify("range_max"));
+    try std.testing.expectEqual(TokenKind{ .builtin_const = .{ .scalar = .{ .target = .{ .clip = 0 }, .kind = .range_size } } }, try classify("range_size"));
+    try std.testing.expectEqual(TokenKind{ .builtin_const = .{ .scalar = .{ .target = .{ .clip = 0 }, .kind = .mask_max } } }, try classify("mask_max"));
+    try std.testing.expectEqual(TokenKind{ .builtin_const = .{ .scalar = .{ .target = .{ .clip = 0 }, .kind = .plane_min } } }, try classify("plane_min"));
+    try std.testing.expectEqual(TokenKind{ .builtin_const = .{ .scalar = .{ .target = .{ .clip = 0 }, .kind = .plane_max } } }, try classify("plane_max"));
+    try std.testing.expectEqual(TokenKind{ .builtin_const = .{ .scalar = .{ .target = .{ .clip = 1 }, .kind = .mask_max } } }, try classify("y:mask_max"));
+    try std.testing.expectEqual(TokenKind{ .builtin_const = .{ .scalar = .{ .target = .{ .clip = 26 }, .kind = .range_max } } }, try classify("src26:range_max"));
+    try std.testing.expectEqual(TokenKind{ .builtin_const = .{ .scalar = .{ .target = .dst, .kind = .plane_max } } }, try classify("dst:plane_max"));
     try std.testing.expectEqualStrings("neutral", (try classify("neutral!")).var_store);
     try std.testing.expectEqualStrings("neutral", (try classify("neutral@")).var_load);
     try std.testing.expectEqual(TokenKind{ .clip_load = 7 }, try classify("e"));
@@ -571,4 +628,39 @@ test "clip, spatial, prop, var, and stack token classification" {
     try std.testing.expectError(error.InvalidToken, classify(":neutral"));
     try std.testing.expectError(error.InvalidToken, classify("dst:"));
     try std.testing.expectError(error.InvalidToken, classify("x:neutral:m"));
+
+    // Scaling operators: 32 is the only float endpoint; f is clip 8; 8l..16f are explicit int ranges.
+    try std.testing.expectEqual(
+        TokenKind{ .scale_op = .{ .mode = .delta, .in_ep = .{ .fixed_int = .{ .bits = 8, .range = .inherit } }, .out_ep = .{ .clip = 0 } } },
+        try classify("scale_delta:8"),
+    );
+    try std.testing.expectEqual(
+        TokenKind{ .scale_op = .{ .mode = .delta, .in_ep = .fixed_float, .out_ep = .{ .clip = 1 } } },
+        try classify("scale_delta:32:y"),
+    );
+    try std.testing.expectEqual(
+        TokenKind{ .scale_op = .{ .mode = .value, .in_ep = .{ .clip = 0 }, .out_ep = .{ .clip = 8 } } },
+        try classify("scale_value:x:f"),
+    );
+    try std.testing.expectEqual(
+        TokenKind{ .scale_op = .{ .mode = .value, .in_ep = .{ .fixed_int = .{ .bits = 16, .range = .full } }, .out_ep = .dst } },
+        try classify("scale_value:16f:dst"),
+    );
+    try std.testing.expectEqual(
+        TokenKind{ .scale_op = .{ .mode = .value, .in_ep = .{ .fixed_int = .{ .bits = 8, .range = .limited } }, .out_ep = .{ .clip = 0 } } },
+        try classify("scale_value:8l"),
+    );
+    try std.testing.expectEqual(
+        TokenKind{ .scale_op = .{ .mode = .mask, .in_ep = .{ .fixed_int = .{ .bits = 8, .range = .inherit } }, .out_ep = .{ .clip = 0 } } },
+        try classify("scale_mask:8"),
+    );
+    try std.testing.expectError(error.InvalidToken, classify("scale_mask:8l"));
+    try std.testing.expectError(error.InvalidToken, classify("scale_mask:8f"));
+    try std.testing.expectError(error.InvalidToken, classify("scale_delta:"));
+    try std.testing.expectError(error.InvalidToken, classify("scale_delta:7"));
+    try std.testing.expectError(error.InvalidToken, classify("scale_delta:17"));
+    try std.testing.expectError(error.InvalidToken, classify("scale_delta:32f"));
+    try std.testing.expectError(error.InvalidToken, classify("scale_delta:08"));
+    try std.testing.expectError(error.InvalidToken, classify("scale_delta:8:16:x"));
+    try std.testing.expectError(error.InvalidToken, classify("scale_delta:8:"));
 }

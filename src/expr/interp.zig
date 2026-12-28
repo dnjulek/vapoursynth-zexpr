@@ -659,6 +659,7 @@ pub fn evalUnaryF32(profile: TargetProfile, op: ast.UnaryOp, a: f32) f32 {
         .asin => asinApprox(profile, a),
         .acos => acosApprox(profile, a),
         .to_f32 => a,
+        .to_i32 => if (std.math.isNan(a)) roundNanF32(profile, a) else roundEvenF32(a),
     };
 }
 
@@ -717,13 +718,15 @@ pub fn evalUnaryVal(profile: TargetProfile, op: ast.UnaryOp, a: EvalVal, opt_int
                 .sgn => return .{ .i = if (iv > 0) 1 else if (iv < 0) -1 else 0 },
                 .not => return .{ .i = if (iv <= 0) 1 else 0 },
                 .bitnot => return .{ .i = ~iv },
+                .to_i32 => return .{ .i = iv },
                 else => {},
             }
         } else {
-            // D10 / akarin `opt=1`: `not` and `bitnot` always produce `i32` even on float inputs.
+            // D10 / akarin `opt=1`: `not`, `bitnot`, and `to_i32` always produce `i32` even on float inputs.
             switch (op) {
                 .not => return .{ .i = if (a.f <= 0.0) 1 else 0 },
                 .bitnot => return .{ .i = ~cvtRoundF32ToI32(profile, a.f) },
+                .to_i32 => return .{ .i = cvtRoundF32ToI32(profile, a.f) },
                 else => {},
             }
         }

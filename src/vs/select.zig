@@ -108,6 +108,31 @@ fn selectGetFrame(
                         return null;
                     };
 
+                    var has_builtin = false;
+                    for (pe.props) |pb| {
+                        if (pb == .builtin) {
+                            has_builtin = true;
+                            break;
+                        }
+                    }
+
+                    var meta_scratch: common.Scratch(builtins.ClipMeta, 32) = .{};
+                    defer meta_scratch.deinit();
+                    var src_metas: []builtins.ClipMeta = &.{};
+                    var dst_meta: builtins.ClipMeta = undefined;
+                    if (has_builtin) {
+                        src_metas = meta_scratch.get(prop_frames.len) orelse {
+                            zapi.setFilterError("Select: out of memory");
+                            return null;
+                        };
+                        for (prop_frames, 0..) |f, ci| {
+                            const vf = zapi.vsapi.getVideoFrameFormat.?(f).*;
+                            src_metas[ci] = common.clipMetaFromFrame(zapi, f, vf, @intCast(p), true).?;
+                        }
+                        const dst_cf = common.colorFamilyFromVs(d.out_vi.format.colorFamily).?;
+                        dst_meta = common.clipMetaFromVi(d.out_vi.format, @intCast(p), dst_cf == .rgb).?;
+                    }
+
                     for (pe.props, 0..) |pb, pi| {
                         switch (pb) {
                             .frame_prop => |fp| {
@@ -115,18 +140,7 @@ fn selectGetFrame(
                                 prop_vals[pi] = common.readFrameProp(zapi, fprops, fp.name_z.ptr, 0.0);
                             },
                             .builtin => |spec| {
-                                const meta = switch (spec.target) {
-                                    .dst => common.clipMetaFromVi(d.out_vi.format, @intCast(p), true),
-                                    .clip => |cid| blk_m: {
-                                        const f = prop_frames[cid];
-                                        const vf = zapi.vsapi.getVideoFrameFormat.?(f).*;
-                                        break :blk_m common.clipMetaFromFrame(zapi, f, vf, @intCast(p), builtins.isRangeKind(spec.kind));
-                                    },
-                                } orelse {
-                                    zapi.setFilterError("Select: unsupported clip format for built-in constant");
-                                    return null;
-                                };
-                                const bv = builtins.resolveMeta(spec.kind, meta) catch {
+                                const bv = builtins.resolveOne(spec, src_metas, dst_meta) catch {
                                     zapi.setFilterError("Select: built-in constants are unsupported on >16-bit integer clips");
                                     return null;
                                 };
@@ -352,31 +366,53 @@ fn createImpl(
         };
         errdefer prog.deinit(allocator);
 
-        // C2 + C4/F5: Reject range-dependent `dst:` constants and >16-bit integer targets in Create,
+        // Reject range-dependent `dst` built-ins and >16-bit integer targets in Create,
         // inspecting only targeted clips so unrelated GRAY24 inputs remain accepted.
-        for (prog.builtins.items) |spec| {
-            if (spec.target == .dst and builtins.isRangeKind(spec.kind)) {
-                return common.fail(
-                    map_out,
-                    filter_name,
-                    "plane {d}: dst:{s} is unsupported in Select",
-                    .{ p, builtins.kindName(spec.kind) },
-                );
+        if (prog.builtins.items.len > 0) {
+            var meta_scratch: common.Scratch(builtins.ClipMeta, 32) = .{};
+            defer meta_scratch.deinit();
+            const src_metas = meta_scratch.get(prop_src.len) orelse return error.OutOfMemory;
+            for (prop_src, 0..) |node, ci| {
+                const vf = zapi.getVideoInfo(node).format;
+                const cf = common.colorFamilyFromVs(vf.colorFamily).?;
+                src_metas[ci] = common.clipMetaFromVi(vf, @intCast(p), cf == .rgb).?;
             }
-            const vf = switch (spec.target) {
-                .dst => vi0.format,
-                .clip => |cid| zapi.getVideoInfo(prop_src[cid]).format,
-            };
-            if (common.colorFamilyFromVs(vf.colorFamily) == null) {
-                return common.fail(map_out, filter_name, "plane {d}: unsupported clip color family for built-in '{s}'", .{ p, builtins.kindName(spec.kind) });
-            }
-            if (vf.sampleType == .Integer and (vf.bitsPerSample < 8 or vf.bitsPerSample > 16)) {
-                return common.fail(
-                    map_out,
-                    filter_name,
-                    "plane {d}: built-in '{s}' is unsupported on {d}-bit integer clip",
-                    .{ p, builtins.kindName(spec.kind), vf.bitsPerSample },
-                );
+            const dst_cf = common.colorFamilyFromVs(vi0.format.colorFamily).?;
+            const dst_meta = common.clipMetaFromVi(vi0.format, @intCast(p), dst_cf == .rgb).?;
+
+            for (prog.builtins.items) |spec| {
+                if (common.validateBuiltinFormats(zapi, spec, prop_src, vi0.format)) |bits| {
+                    return common.fail(
+                        map_out,
+                        filter_name,
+                        "plane {d}: built-in '{s}' is unsupported on {d}-bit integer clip",
+                        .{ p, spec.formatName(), bits },
+                    );
+                }
+                const needs_dst_range = builtins.dependsOnDstRange(spec, src_metas, dst_meta) catch {
+                    return common.fail(
+                        map_out,
+                        filter_name,
+                        "plane {d}: built-in '{s}' is unsupported on >16-bit integer clip",
+                        .{ p, spec.formatName() },
+                    );
+                };
+                if (needs_dst_range) {
+                    switch (spec) {
+                        .scalar => return common.fail(
+                            map_out,
+                            filter_name,
+                            "plane {d}: dst:{s} is unsupported in Select",
+                            .{ p, spec.formatName() },
+                        ),
+                        .scale => return common.fail(
+                            map_out,
+                            filter_name,
+                            "plane {d}: {s} with a range-dependent dst endpoint is unsupported in Select",
+                            .{ p, spec.formatName() },
+                        ),
+                    }
+                }
             }
         }
 

@@ -157,16 +157,15 @@ fn run(init: std.process.Init) !void {
     const cpu = cpu_mod.detect();
     const profile = interp.TargetProfile.fromCpuWithOracleFma(cpu, cpu_mod.readOracleFmaOverride());
     const fmts = [_]ast.SampleFormat{ fmt, fmt, fmt, fmt };
-    const is_full = if (fmt.is_float)
-        true
-    else
-        opt_full_range orelse (color_family == .rgb);
+    const raw_is_full = opt_full_range orelse (color_family == .rgb);
+    const is_full = if (fmt.is_float) true else raw_is_full;
     const meta: builtins_mod.ClipMeta = .{
         .is_float = fmt.is_float,
         .bits_per_sample = fmt.bits_per_sample,
         .color_family = color_family,
         .plane_idx = plane_idx,
         .is_full_range = is_full,
+        .raw_is_full_range = raw_is_full,
     };
     const metas = [_]builtins_mod.ClipMeta{ meta, meta, meta, meta };
     const builtin_ctx: builtins_mod.ResolveContext = .{

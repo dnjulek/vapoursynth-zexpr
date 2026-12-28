@@ -308,7 +308,13 @@ pub const GpuPlan = struct {
                 .const_f32 => |v| .{ .f = v },
                 .const_i32 => |v| .{ .i = v },
                 .load_prop => |pid| .{ .f = if (pid < props.len) props[pid] else std.math.nan(f32) },
-                .load_builtin => |lb| if (lb.builtin_idx < builtin_vals.len) builtin_vals[lb.builtin_idx] else .{ .f = 0.0 },
+                .load_builtin => |lb| blk: {
+                    const v = if (lb.builtin_idx < builtin_vals.len) builtin_vals[lb.builtin_idx] else interp.EvalVal{ .f = 0.0 };
+                    break :blk if (opt_int and lb.is_i32)
+                        .{ .i = if (v == .i) v.i else @intFromFloat(v.f) }
+                    else
+                        .{ .f = v.asF32() };
+                },
                 .frame_n => if (opt_int) .{ .i = frame_n } else .{ .f = @floatFromInt(frame_n) },
                 .plane_width => if (opt_int) .{ .i = width } else .{ .f = @floatFromInt(width) },
                 .plane_height => if (opt_int) .{ .i = height } else .{ .f = @floatFromInt(height) },

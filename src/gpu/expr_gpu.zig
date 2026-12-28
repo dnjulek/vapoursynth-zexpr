@@ -62,6 +62,8 @@ const GpuExprData = struct {
     clip_num_frames: []i32,
     src_fmts: []ast.SampleFormat,
     src_vfs: []vs.VideoFormat,
+    /// Deduplicated clip IDs whose `_Range` frame property is read by dynamic built-ins on any plane.
+    range_clips: []ast.ClipId,
     out_vi: vs.VideoInfo,
     dst_fmt: ast.SampleFormat,
     planes: [max_planes]GpuPlaneExec,
@@ -80,6 +82,7 @@ const GpuExprData = struct {
         allocator.free(self.clip_num_frames);
         allocator.free(self.src_fmts);
         allocator.free(self.src_vfs);
+        allocator.free(self.range_clips);
         allocator.destroy(self);
     }
 };
@@ -183,6 +186,24 @@ fn gpuExprGetFrame(
             const wg_x: u32 = 32;
             const wg_y: u32 = 8;
 
+            // Read per-frame `_Range` once per frame for only the clips referenced by dynamic built-ins.
+            var clip_full_scratch: common.Scratch(bool, 32) = .{};
+            defer clip_full_scratch.deinit();
+            var clip_raw_full: []bool = &.{};
+            if (d.range_clips.len > 0) {
+                clip_raw_full = clip_full_scratch.get(d.nodes.len) orelse {
+                    zapi.setFilterError("Expr: out of memory");
+                    return null;
+                };
+                for (d.src_vfs, 0..) |vf, ci| {
+                    clip_raw_full[ci] = (common.colorFamilyFromVs(vf.colorFamily) orelse .gray) == .rgb;
+                }
+                for (d.range_clips) |cid| {
+                    const fprops = zapi.vsapi.getFramePropertiesRO.?(src_frames[cid]);
+                    clip_raw_full[cid] = common.readFrameRawIsFullRange(zapi, fprops, d.src_vfs[cid]);
+                }
+            }
+
             // Allocate a single combined overflow table per frame when any plane exceeds push constants.
             var total_table_bytes: u64 = 0;
             var plane_table_off: [max_planes]u64 = .{ 0, 0, 0 };
@@ -236,25 +257,26 @@ fn gpuExprGetFrame(
                     zapi.setFilterError("Expr: out of memory");
                     return null;
                 };
-                for (comp.builtins, 0..) |spec, bi| {
-                    if (!builtins.isRangeKind(spec.kind)) {
-                        bi_vals[bi] = .{ .f = 0.0 };
-                        continue;
+                if (comp.builtins.len > 0) {
+                    var meta_scratch: common.Scratch(builtins.ClipMeta, 32) = .{};
+                    defer meta_scratch.deinit();
+                    const src_metas = meta_scratch.get(d.nodes.len) orelse {
+                        zapi.setFilterError("Expr: out of memory");
+                        return null;
+                    };
+                    for (d.src_vfs, 0..) |vf, ci| {
+                        const raw_full = if (clip_raw_full.len > 0) clip_raw_full[ci] else (common.colorFamilyFromVs(vf.colorFamily) orelse .gray) == .rgb;
+                        src_metas[ci] = common.clipMetaFromVi(vf, @intCast(p), raw_full).?;
                     }
-                    const target_frame = switch (spec.target) {
-                        .clip => |cid| src_frames[cid].?,
-                        .dst => src_frames[0].?,
-                    };
-                    const target_vf = switch (spec.target) {
-                        .clip => |cid| d.src_vfs[cid],
-                        .dst => d.out_vi.format,
-                    };
-                    const meta = common.clipMetaFromFrame(zapi, target_frame, target_vf, @intCast(p), true).?;
-                    const bv = builtins.resolveMeta(spec.kind, meta) catch unreachable;
-                    bi_vals[bi] = if (comp.plan.key.opt_int and bv.i32_val != null)
-                        .{ .i = bv.i32_val.? }
-                    else
-                        .{ .f = bv.f32Val() };
+                    const dst_raw_full = if (clip_raw_full.len > 0) clip_raw_full[0] else (common.colorFamilyFromVs(d.out_vi.format.colorFamily) orelse .gray) == .rgb;
+                    const dst_meta = common.clipMetaFromVi(d.out_vi.format, @intCast(p), dst_raw_full).?;
+                    for (comp.builtins, 0..) |spec, bi| {
+                        const bv = builtins.resolveOne(spec, src_metas, dst_meta) catch unreachable;
+                        bi_vals[bi] = if (comp.plan.key.opt_int and bv.i32_val != null)
+                            .{ .i = bv.i32_val.? }
+                        else
+                            .{ .f = bv.f32Val() };
+                    }
                 }
 
                 // Evaluate per-frame uniform words (static constants + host-hoisted subexpressions).
@@ -419,6 +441,8 @@ pub fn createGpu(
     var all_processed = true;
     const src_metas = try allocator.alloc(builtins.ClipMeta, nodes.len);
     defer allocator.free(src_metas);
+    var range_clips_list: std.ArrayList(ast.ClipId) = .empty;
+    defer range_clips_list.deinit(allocator);
 
     for (0..num_planes) |p| {
         const expr_str = plane_exprs[p];
@@ -452,8 +476,31 @@ pub fn createGpu(
             .opt_int = opt_int,
             .builtin_ctx = &resolve_ctx,
             .dynamic_range_builtins = true,
-        }) catch |err| {
-            return common.fail(map_out, "Expr", "parse error on plane {d}: {s}", .{ p, @errorName(err) });
+        }) catch |err| switch (err) {
+            error.UnsupportedIntBitDepthConstant => {
+                // Re-parse without builtin resolution only on this error path to name the offending built-in.
+                if (parser.parse(allocator, effective_expr, .{
+                    .mode = .expr,
+                    .num_clips = @intCast(nodes.len),
+                    .default_boundary = default_boundary,
+                    .opt_int = opt_int,
+                })) |parsed| {
+                    var diag_prog = parsed;
+                    defer diag_prog.deinit(allocator);
+                    for (diag_prog.builtins.items) |spec| {
+                        if (common.validateBuiltinFormats(zapi, spec, nodes, out_vi.format) != null) {
+                            return common.fail(
+                                map_out,
+                                "Expr",
+                                "plane {d}: built-in '{s}' is unsupported on >16-bit integer clips",
+                                .{ p, spec.formatName() },
+                            );
+                        }
+                    }
+                } else |_| {}
+                return common.fail(map_out, "Expr", "plane {d}: built-in is unsupported on >16-bit integer clips", .{p});
+            },
+            else => return common.fail(map_out, "Expr", "parse error on plane {d}: {s}", .{ p, @errorName(err) }),
         };
         defer prog.deinit(allocator);
 
@@ -494,8 +541,34 @@ pub fn createGpu(
         const props = try common.buildPropBindings(allocator, &prog);
         errdefer common.freePropBindings(allocator, props);
 
-        const bi_slice = try allocator.dupe(builtins.BuiltinSpec, prog.builtins.items);
+        var has_dyn_builtins = false;
+        for (plan.host_ops) |hop| {
+            if (hop == .load_builtin) {
+                has_dyn_builtins = true;
+                break;
+            }
+        }
+        const bi_slice: []builtins.BuiltinSpec = if (has_dyn_builtins)
+            try allocator.dupe(builtins.BuiltinSpec, prog.builtins.items)
+        else
+            &.{};
         errdefer allocator.free(bi_slice);
+
+        if (has_dyn_builtins) {
+            for (bi_slice) |spec| {
+                const rlist = builtins.rangeClipIds(spec, src_metas, dst_meta) catch unreachable;
+                for (rlist.slice()) |cid| {
+                    var seen = false;
+                    for (range_clips_list.items) |existing| {
+                        if (existing == cid) {
+                            seen = true;
+                            break;
+                        }
+                    }
+                    if (!seen) try range_clips_list.append(allocator, cid);
+                }
+            }
+        }
 
         const abi = spirv_emit.AbiLayout.compute(plan.used_clips.len, plan.uniforms.len);
         planes[p] = .{ .compute = .{
@@ -507,6 +580,10 @@ pub fn createGpu(
         } };
     }
 
+    const range_clips = try range_clips_list.toOwnedSlice(allocator);
+    var owns_range_clips = true;
+    errdefer if (owns_range_clips) allocator.free(range_clips);
+
     const deps = try allocator.alloc(vs.FilterDependency, nodes.len);
     defer allocator.free(deps);
     const data = try allocator.create(GpuExprData);
@@ -514,6 +591,7 @@ pub fn createGpu(
     keep_gpu = true;
     owns_src_fmts = false;
     owns_src_vfs = false;
+    owns_range_clips = false;
 
     data.* = .{
         .ctx = ctx,
@@ -522,6 +600,7 @@ pub fn createGpu(
         .clip_num_frames = clip_num_frames,
         .src_fmts = src_fmts,
         .src_vfs = src_vfs,
+        .range_clips = range_clips,
         .out_vi = out_vi,
         .dst_fmt = dst_fmt,
         .planes = planes,

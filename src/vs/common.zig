@@ -108,28 +108,35 @@ pub fn colorFamilyFromVs(cf: vs.ColorFamily) ?builtins.ColorFamily {
     };
 }
 
-/// C7 + D11: Unified per-frame `_Range` resolver (`_Range` exact int -> legacy `_ColorRange` -> family default).
-pub fn readFrameIsFullRange(zapi: ZAPI, props: ?*const vs.Map, vf: vs.VideoFormat) bool {
+/// Unified per-frame raw `_Range` resolver (`_Range` exact int -> legacy `_ColorRange` -> family default).
+/// Unlike `readFrameIsFullRange`, preserves `_Range` on float clips for `scale_*` operators.
+pub fn readFrameRawIsFullRange(zapi: ZAPI, props: ?*const vs.Map, vf: vs.VideoFormat) bool {
     const cf = colorFamilyFromVs(vf.colorFamily) orelse .gray;
-    if (vf.sampleType == .Float) return true;
     const opt_range: ?i64 = if (props != null) getOptInt64(zapi, props, "_Range") else null;
     const opt_legacy: ?i64 = if (props != null and (opt_range == null or (opt_range.? != 0 and opt_range.? != 1)))
         getOptInt64(zapi, props, "_ColorRange")
     else
         null;
-    return builtins.resolveRangeFlag(opt_range, opt_legacy, false, cf);
+    return builtins.resolveRawRangeFlag(opt_range, opt_legacy, cf);
 }
 
-/// F5: Build `ClipMeta` directly from `VideoFormat` without calling `toSampleFormat`, so `Select`/`PropExpr`
+/// Unified per-frame `_Range` resolver for scalar built-ins (float formats are always full range).
+pub fn readFrameIsFullRange(zapi: ZAPI, props: ?*const vs.Map, vf: vs.VideoFormat) bool {
+    if (vf.sampleType == .Float) return true;
+    return readFrameRawIsFullRange(zapi, props, vf);
+}
+
+/// Build `ClipMeta` directly from `VideoFormat` without calling `toSampleFormat`, so `Select`/`PropExpr`
 /// continue accepting 17..31-bit integer clips (e.g. `GRAY24`).
-pub fn clipMetaFromVi(vf: vs.VideoFormat, plane_idx: u8, is_full_range: bool) ?builtins.ClipMeta {
+pub fn clipMetaFromVi(vf: vs.VideoFormat, plane_idx: u8, raw_is_full_range: bool) ?builtins.ClipMeta {
     const cf = colorFamilyFromVs(vf.colorFamily) orelse return null;
     return .{
         .is_float = vf.sampleType == .Float,
         .bits_per_sample = @intCast(vf.bitsPerSample),
         .color_family = cf,
         .plane_idx = plane_idx,
-        .is_full_range = if (vf.sampleType == .Float) true else is_full_range,
+        .is_full_range = if (vf.sampleType == .Float) true else raw_is_full_range,
+        .raw_is_full_range = raw_is_full_range,
     };
 }
 
@@ -141,13 +148,50 @@ pub fn clipMetaFromFrame(
     read_range: bool,
 ) ?builtins.ClipMeta {
     const cf = colorFamilyFromVs(vf.colorFamily) orelse return null;
-    const is_full = if (vf.sampleType == .Float)
-        true
-    else if (read_range)
-        readFrameIsFullRange(zapi, zapi.vsapi.getFramePropertiesRO.?(frame), vf)
+    const raw_full = if (read_range)
+        readFrameRawIsFullRange(zapi, zapi.vsapi.getFramePropertiesRO.?(frame), vf)
     else
         (cf == .rgb);
-    return clipMetaFromVi(vf, plane_idx, is_full);
+    return clipMetaFromVi(vf, plane_idx, raw_full);
+}
+
+fn checkBuiltinVf(vf: vs.VideoFormat) ?c_int {
+    if (vf.colorFamily == .Undefined) return null;
+    if (vf.sampleType == .Integer and (vf.bitsPerSample < 8 or vf.bitsPerSample > 16)) {
+        return vf.bitsPerSample;
+    }
+    return null;
+}
+
+/// Validate all clip/`dst` video formats referenced by `spec` (ignoring `.Undefined` variable formats).
+/// Returns the unsupported integer `bitsPerSample` if any targeted clip is outside 8..16-bit integer.
+pub fn validateBuiltinFormats(
+    zapi: ZAPI,
+    spec: builtins.BuiltinSpec,
+    nodes: []const *vs.Node,
+    dst_vf: vs.VideoFormat,
+) ?c_int {
+    switch (spec) {
+        .scalar => |sc| {
+            const vf = switch (sc.target) {
+                .clip => |cid| zapi.getVideoInfo(nodes[cid]).format,
+                .dst => dst_vf,
+            };
+            return checkBuiltinVf(vf);
+        },
+        .scale => |s| {
+            const eps = [_]builtins.ScaleEndpoint{ s.spec.in_ep, s.spec.out_ep };
+            for (eps) |ep| {
+                const vf = switch (ep) {
+                    .clip => |cid| zapi.getVideoInfo(nodes[cid]).format,
+                    .dst => dst_vf,
+                    .fixed_int, .fixed_float => continue,
+                };
+                if (checkBuiltinVf(vf)) |bits| return bits;
+            }
+            return null;
+        },
+    }
 }
 
 pub inline fn clampFrameIdx(n: c_int, num_frames: i32) c_int {

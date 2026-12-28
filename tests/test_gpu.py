@@ -371,6 +371,170 @@ def test_gpu_props_dynamic_range_overflow_and_copy(core: vs.Core):
     assert np.all(np.asarray(g_ov[1]) == 0) and np.all(np.asarray(g_ov[2]) == 0)
 
 
+def test_gpu_scale_operators(core: vs.Core):
+    """GPU vs CPU parity for scale_delta/scale_value/scale_mask incl. chroma bias toggle, opt=1, float _Range, k=3."""
+
+    def with_range(clip: vs.VideoNode, fn) -> vs.VideoNode:
+        def apply(n: int, f: vs.VideoFrame) -> vs.VideoFrame:
+            out = f.copy()
+            r = fn(n)
+            if r is not None:
+                out.props["_Range"] = r
+            return out
+
+        return clip.std.ModifyFrame(clip, apply)
+
+    # 1. Chroma bias flip (`scale_value:8` limited bare 8, and `scale_value:8f` bias=-128 on full) on YUV444P16 GPU (opt=0 & opt=1)!
+    y16 = with_range(
+        core.std.BlankClip(format=vs.YUV444P16, width=32, height=16, length=3, color=[1000, 2000, 3000]),
+        lambda n: [0, 1, 0][n],
+    )
+    for opt in (0, 1):
+        for fn, exp_y, exp_uv in ((0, 25600, 25600), (1, 25137, 24576), (2, 25600, 25600)):
+            cp, gp = _eval_pair(core, [y16], ["100 scale_value:8"], frame_n=fn, opt=opt)
+            for a, b in zip(cp, gp):
+                assert np.array_equal(a, b), f"chroma bias flip mismatch on frame {fn} opt={opt}"
+            assert int(gp[0][0, 0]) == exp_y
+            assert int(gp[1][0, 0]) == exp_uv
+            assert int(gp[2][0, 0]) == exp_uv
+        cp_8f, gp_8f = _eval_pair(core, [y16], ["100 scale_value:8f"], frame_n=1, opt=opt)
+        assert np.array_equal(cp_8f[0], gp_8f[0]) and np.array_equal(cp_8f[1], gp_8f[1])
+        assert int(gp_8f[0][0, 0]) == 25700 and int(gp_8f[1][0, 0]) == 25572
+
+    # 2. `opt=1` scale_delta:x:10 (GRAY8) and scale_delta:8 (GRAY10) flipping limited <-> full on GPU (auto-rounded & clamped)!
+    g8 = with_range(_make_noise_clip(core, vs.GRAY8, 32, 16, length=2, seed=801), lambda n: n)
+    g10 = with_range(_make_noise_clip(core, vs.GRAY10, 32, 16, length=2, seed=802), lambda n: n)
+    for opt in (0, 1):
+        for fn in (0, 1):
+            cp, gp = _eval_pair(core, [g8], ["x scale_delta:x:10"], format=vs.GRAYS, frame_n=fn, opt=opt)
+            _assert_close_f32(cp[0], gp[0], max_ulp=1)
+            cp10, gp10 = _eval_pair(core, [g10], ["50 scale_delta:8"], format=vs.GRAYS, frame_n=fn, opt=opt)
+            _assert_close_f32(cp10[0], gp10[0], max_ulp=1)
+            cp_id, gp_id = _eval_pair(core, [g8], ["x scale_value:x:x"], frame_n=fn, opt=opt)
+            assert np.array_equal(cp_id[0], gp_id[0])
+
+    # 3. Float clips carrying raw `_Range=0` vs `_Range=1` on GPU (YUV420PS & YUV444PH), plus float -> int dst & clip -> fixed.
+    for fmt in (vs.YUV420PS, vs.YUV444PH):
+        cf = with_range(_make_noise_clip(core, fmt, 32, 16, length=2, seed=810), lambda n: n)
+        for expr in ("x 10 scale_delta:8 +", "100 scale_value:8", "32 scale_mask:8"):
+            for fn in (0, 1):
+                cp, gp = _eval_pair(core, [cf], [expr], frame_n=fn)
+                for a, b in zip(cp, gp):
+                    _assert_close_f32(a.astype(np.float32), b.astype(np.float32), max_ulp=2, max_abs=1e-3 if fmt == vs.YUV444PH else 1e-6)
+
+    yps_3 = with_range(_make_noise_clip(core, vs.YUV420PS, 32, 16, length=3, seed=815), lambda n: [0, 1, None][n])
+    for fn in (0, 1, 2):
+        for expr in ("x scale_value:x:dst", "10 scale_delta:8:dst", "0.05 scale_delta:32:dst"):
+            cp, gp = _eval_pair(core, [yps_3], [expr], format=vs.YUV420P16, frame_n=fn)
+            for a, b in zip(cp, gp):
+                assert np.max(np.abs(a.astype(np.int32) - b.astype(np.int32))) <= 1, f"float->int dst mismatch {expr} fn={fn}"
+    for fn in (0, 1):
+        cp, gp = _eval_pair(core, [yps_3], ["0.05 scale_delta:x:8"], format=vs.YUV420PS, frame_n=fn)
+        for a, b in zip(cp, gp):
+            assert np.array_equal(a, b)
+
+    # 4. Multi-clip normalized blend + YUV444P8/RGB24 missing `_Range` + 3 distinct `_Range` clips.
+    c8 = with_range(_make_noise_clip(core, vs.YUV420P8, 32, 16, length=2, seed=820), lambda n: n)
+    c16 = with_range(_make_noise_clip(core, vs.YUV420P16, 32, 16, length=2, seed=821), lambda n: 1 - n)
+    for fn in (0, 1):
+        cp, gp = _eval_pair(
+            core,
+            [c8, c16],
+            ["x scale_value:x:32 y scale_value:y:32 0.5 lerp scale_value:32:dst"],
+            format=vs.YUV420P10,
+            frame_n=fn,
+        )
+        for a, b in zip(cp, gp):
+            assert np.max(np.abs(a.astype(np.int32) - b.astype(np.int32))) <= 1
+
+    yuv8 = core.std.BlankClip(format=vs.YUV444P8, width=16, height=8, length=1, color=[16, 128, 235])
+    rgb24 = core.std.BlankClip(format=vs.RGB24, width=16, height=8, length=1, color=[0, 0, 0])
+    cp, gp = _eval_pair(core, [yuv8, rgb24], ["x scale_value:x:y"])
+    for a, b in zip(cp, gp):
+        assert np.array_equal(a, b)
+    assert int(gp[0][0, 0]) == 0 and int(gp[2][0, 0]) == 255
+
+    g16 = core.std.BlankClip(format=vs.GRAY16, width=16, height=8, length=4)
+    cx = with_range(g16, lambda n: n & 1)
+    cy = with_range(g16, lambda n: (n >> 1) & 1)
+    cz = with_range(g16, lambda n: (n & 1) ^ ((n >> 1) & 1))
+    for fn in range(4):
+        cp, gp = _eval_pair(core, [cx, cy, cz], ["10 scale_delta:8:x 10 scale_delta:8:y + 10 scale_delta:8:z +"], frame_n=fn)
+        assert np.array_equal(cp[0], gp[0])
+
+    # 5. Auto-rounded & auto-clamped fractional threshold + out-of-range + OOR 10-bit identity + per-pixel runtime clamp on GPU.
+    g10_201 = with_range(core.std.BlankClip(format=vs.GRAY10, width=16, height=8, length=2, color=[201]), lambda n: n)
+    for fn in (0, 1):
+        for expr in (
+            "x 50 scale_delta:8 >",
+            "x -10 scale_delta:8 +",
+            "-5 scale_value:8",
+            "300 scale_value:8",
+            "2.0 scale_mask:32",
+        ):
+            cp, gp = _eval_pair(core, [g10_201], [expr], format=vs.GRAYS, frame_n=fn)
+            assert np.array_equal(cp[0], gp[0]), f"GPU round/clamp mismatch for {expr!r} fn={fn}"
+    # Verify exact auto-clamp on GPU (writing to GRAYS proves scale_* itself clamped to [0, 1023], not frame store):
+    _, gp_neg = _eval_pair(core, [g10_201], ["-5 scale_value:8"], format=vs.GRAYS, frame_n=1)
+    _, gp_hi = _eval_pair(core, [g10_201], ["300 scale_value:8"], format=vs.GRAYS, frame_n=1)
+    assert float(gp_neg[0][0, 0]) == 0.0 and float(gp_hi[0][0, 0]) == 1023.0
+    # Verify auto-round boundary: limited frame 0 (`50*4 = 200`, `201 > 200` -> 1) vs full frame 1 (`round(200.588) = 201`, `201 > 201` -> 0):
+    _, gp_lim = _eval_pair(core, [g10_201], ["x 50 scale_delta:8 >"], frame_n=0)
+    _, gp_full = _eval_pair(core, [g10_201], ["x 50 scale_delta:8 >"], frame_n=1)
+    assert int(gp_lim[0][0, 0]) == 1 and int(gp_full[0][0, 0]) == 0
+
+    # OOR 10-bit pixel (2000 in uint16) clamped to 1023 on identity scale ops on GPU (opt=0 & opt=1):
+    def write_oor10(n: int, f: vs.VideoFrame) -> vs.VideoFrame:
+        out = f.copy()
+        arr = np.asarray(out[0])
+        arr[:, :8] = 2000
+        arr[:, 8:] = 500
+        return out
+
+    g10_oor = core.std.BlankClip(format=vs.GRAY10, width=16, height=8, length=1).std.SetFrameProp("_Range", intval=0)
+    g10_oor = g10_oor.std.ModifyFrame(g10_oor, write_oor10)
+    for opt in (0, 1):
+        cp, gp = _eval_pair(core, [g10_oor], ["x scale_value:x:x"], format=vs.GRAYS, opt=opt)
+        assert np.array_equal(cp[0], gp[0]) and np.all(gp[0][:, :8] == 1023.0) and np.all(gp[0][:, 8:] == 500.0)
+
+    # Non-constant per-pixel runtime round + clamp & reverse `clip -> fixed` on GPU:
+    g16_noise = with_range(_make_noise_clip(core, vs.GRAY16, 33, 15, length=2, seed=830), lambda n: n)
+    for fn in (0, 1):
+        for expr in ("x 100 - scale_delta:x:16", "x 0.5 + scale_mask:x:x"):
+            cp, gp = _eval_pair(core, [g8], [expr], format=vs.GRAYS, frame_n=fn)
+            assert np.array_equal(cp[0], gp[0]), f"GPU per-pixel clamp mismatch {expr!r} fn={fn}"
+        for expr in ("x 2 * scale_value:x:10", "x scale_value:x:8", "x scale_mask:x:8"):
+            cp, gp = _eval_pair(core, [g16_noise], [expr], format=vs.GRAYS, frame_n=fn)
+            _assert_close_f32(cp[0], gp[0], max_ulp=1)
+
+    # 6. CPU vs GPU `opt=1` exact i32 parity for integer-output scale_* (incl. >2^24 exact arithmetic,
+    #    8->16 exact-int dynamic scale_value chroma, scale_mask, and NaN -> peak).
+    for fn in (0, 1):
+        cp_i, gp_i = _eval_pair(
+            core,
+            [g16_noise],
+            ["10 scale_delta:8 100000 * 1 +"],
+            format=vs.GRAY32,
+            frame_n=fn,
+            opt=1,
+        )
+        assert np.array_equal(cp_i[0], gp_i[0]), f"opt=1 >2^24 scale_delta mismatch fn={fn}"
+        exp_v = (2560 if fn == 0 else 2570) * 100000 + 1
+        assert int(gp_i[0][0, 0]) == exp_v
+
+        cp_nan, gp_nan = _eval_pair(core, [g16_noise], ["0 0 / scale_delta:8:16"], format=vs.GRAYS, frame_n=fn, opt=1)
+        assert np.array_equal(cp_nan[0], gp_nan[0]) and float(gp_nan[0][0, 0]) == 65535.0
+
+        for expr in ("x scale_value:x:y y - abs", "x scale_mask:x:y y - abs"):
+            cp_m, gp_m = _eval_pair(core, [c8, c16], [expr], format=vs.YUV420P16, frame_n=fn, opt=1)
+            for a, b in zip(cp_m, gp_m):
+                assert np.array_equal(a, b), f"opt=1 mixed 8/16 mismatch {expr!r} fn={fn}"
+
+        cp_8_16, gp_8_16 = _eval_pair(core, [c8], ["x scale_value:x:dst"], format=vs.YUV420P16, frame_n=fn, opt=1)
+        for a, b in zip(cp_8_16, gp_8_16):
+            assert np.array_equal(a, b), f"opt=1 8->16 chroma mismatch fn={fn}"
+
+
 def test_gpu_residency_and_error_guards(core: vs.Core):
     c_cpu = core.std.BlankClip(format=vs.YUV420P16, width=64, height=64, length=2, color=[1000, 2000, 3000])
     c_gpu = c_cpu.std.GPUUpload()
@@ -405,6 +569,13 @@ def test_gpu_residency_and_error_guards(core: vs.Core):
     deep_chain = "x " + "X * Y + " * 10000
     with pytest.raises(vs.Error, match="GPUDownload"):
         core.zexpr.Expr([c_gpu], [deep_chain])
+
+    # >16-bit integer built-in diagnostics match CPU and name the offending built-in
+    c32_gpu = core.std.BlankClip(format=vs.GRAY32, width=32, height=32, length=1).std.GPUUpload()
+    with pytest.raises(vs.Error, match="built-in 'range_max' is unsupported on >16-bit integer clips"):
+        core.zexpr.Expr([c32_gpu], ["range_max"])
+    with pytest.raises(vs.Error, match="built-in 'scale_delta' is unsupported on >16-bit integer clips"):
+        core.zexpr.Expr([c32_gpu], ["x scale_delta:8"])
 
 
 def test_gpu_random_exact_fuzzer(core: vs.Core):
@@ -526,7 +697,9 @@ for i in range(270):
 # 3. Execute live filters AFTER eviction to prove refcount protected their VkPipelines!
 for flt in live:
     _ = flt.std.GPUDownload().get_frame(0)
-# 4. Spatial + overflow table (>32 clips) + Select + PropExpr
+# 4. Spatial + overflow table (>32 clips) + scale operators + Select + PropExpr
+sc = core.zexpr.Expr([c], ["x 10 scale_delta:8 + 100 scale_value:8 + 32 scale_mask:8 -"])
+_ = sc.std.GPUDownload().get_frame(0)
 clips40 = [c] * 40
 s40 = core.zexpr.Expr(clips40, [" ".join(f"src{{i}}" for i in range(40)) + " +" * 39])
 _ = s40.std.GPUDownload().get_frame(0)

@@ -251,7 +251,7 @@ fn runPhaseAOnce(allocator: std.mem.Allocator, prog: *ast.Program, profile: inte
                     try new_nodes.append(allocator, constNode(folded));
                     break :blk idx;
                 }
-                if (u.op == .to_f32 and new_nodes.items[a] == .unary and new_nodes.items[a].unary.op == .to_f32) {
+                if ((u.op == .to_f32 or u.op == .to_i32) and new_nodes.items[a] == .unary and new_nodes.items[a].unary.op == u.op) {
                     changed = true;
                     break :blk a;
                 }

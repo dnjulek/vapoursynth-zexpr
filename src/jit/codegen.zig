@@ -2980,6 +2980,7 @@ fn emitUnaryF32(b: *aj.Builder, op: ast.UnaryOp, dst: aj.Reg, a: aj.Reg, use_con
         .asin => math_jit.emitAsin(b, dst, a),
         .acos => math_jit.emitAcos(b, dst, a),
         .to_f32 => b.vecOp2(.mov, dst, a),
+        .to_i32 => pixel.emitRoundF32(b, dst, a, .round_even),
     }
 }
 
@@ -2993,6 +2994,7 @@ fn emitUnaryF32ToI32(b: *aj.Builder, op: ast.UnaryOp, dst: aj.Reg, a: aj.Reg) vo
             b.vecOp2(.cvt_round_f32_to_i32, dst, a);
             b.vecOp2(.not_u32, dst, dst);
         },
+        .to_i32 => b.vecOp2(.cvt_round_f32_to_i32, dst, a),
         else => unreachable,
     }
 }
@@ -3018,6 +3020,7 @@ fn emitUnaryI32(b: *aj.Builder, op: ast.UnaryOp, dst: aj.Reg, a: aj.Reg) void {
             b.vecOp3(.and_u32, dst, dst, b.constI32Splat(1));
         },
         .bitnot => b.vecOp2(.not_u32, dst, a),
+        .to_i32 => b.vecOp2(.mov, dst, a),
         else => unreachable,
     }
 }

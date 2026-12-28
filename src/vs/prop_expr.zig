@@ -154,6 +154,28 @@ fn propExprGetFrame(
                                     return null;
                                 };
 
+                                var has_builtin = false;
+                                for (ce.props) |pb| {
+                                    if (pb == .builtin) {
+                                        has_builtin = true;
+                                        break;
+                                    }
+                                }
+
+                                var meta_scratch: common.Scratch(builtins.ClipMeta, 32) = .{};
+                                defer meta_scratch.deinit();
+                                var src_metas: []builtins.ClipMeta = &.{};
+                                if (has_builtin) {
+                                    src_metas = meta_scratch.get(src_frames.len) orelse {
+                                        zapi.setFilterError("PropExpr: out of memory");
+                                        return null;
+                                    };
+                                    for (src_frames, 0..) |f, ci| {
+                                        const vf = zapi.vsapi.getVideoFrameFormat.?(f).*;
+                                        src_metas[ci] = common.clipMetaFromFrame(zapi, f, vf, 0, true).?;
+                                    }
+                                }
+
                                 for (ce.props, 0..) |pb, pi| {
                                     switch (pb) {
                                         .frame_prop => |fp| {
@@ -161,18 +183,8 @@ fn propExprGetFrame(
                                             prop_vals[pi] = common.readFrameProp(zapi, fprops, fp.name_z.ptr, 0.0);
                                         },
                                         .builtin => |bspec| {
-                                            const cid: usize = switch (bspec.target) {
-                                                .clip => |c| c,
-                                                .dst => 0,
-                                            };
-                                            const f = src_frames[cid];
-                                            const vf = zapi.vsapi.getVideoFrameFormat.?(f).*;
-                                            const meta = common.clipMetaFromFrame(zapi, f, vf, 0, builtins.isRangeKind(bspec.kind)) orelse {
-                                                common.setFilterErrorFmt(zapi, filter_name, "key '{s}': unsupported clip format for built-in constant '{s}'", .{ spec.key_z, @tagName(bspec.kind) });
-                                                return null;
-                                            };
-                                            const bv = builtins.resolveMeta(bspec.kind, meta) catch {
-                                                common.setFilterErrorFmt(zapi, filter_name, "key '{s}': built-in constant '{s}' is unsupported on >16-bit integer clips", .{ spec.key_z, @tagName(bspec.kind) });
+                                            const bv = builtins.resolveOne(bspec, src_metas, src_metas[0]) catch {
+                                                common.setFilterErrorFmt(zapi, filter_name, "key '{s}': built-in '{s}' is unsupported on >16-bit integer clips", .{ spec.key_z, bspec.formatName() });
                                                 return null;
                                             };
                                             prop_vals[pi] = bv.f32Val();
@@ -265,26 +277,17 @@ fn parseDataKeySpec(
         };
         errdefer prog.deinit(allocator);
 
-        // C4/F5: Reject >16-bit integer targets in Create when the targeted clip has a known constant format;
+        // Reject >16-bit integer targets in Create when the targeted clip has a known constant format;
         // variable-format clips are checked per frame in `propExprGetFrame`.
+        const dst_vf = zapi.getVideoInfo(nodes[0]).format;
         for (prog.builtins.items) |spec| {
-            const cid: usize = switch (spec.target) {
-                .clip => |c| c,
-                .dst => 0,
-            };
-            const vf = zapi.getVideoInfo(nodes[cid]).format;
-            if (vf.colorFamily != .Undefined) {
-                if (common.colorFamilyFromVs(vf.colorFamily) == null) {
-                    return common.fail(map_out, filter_name, "property '{s}': unsupported clip color family for built-in '{s}'", .{ std.mem.span(key_z_in), builtins.kindName(spec.kind) });
-                }
-                if (vf.sampleType == .Integer and (vf.bitsPerSample < 8 or vf.bitsPerSample > 16)) {
-                    return common.fail(
-                        map_out,
-                        filter_name,
-                        "property '{s}': built-in '{s}' is unsupported on {d}-bit integer clip",
-                        .{ std.mem.span(key_z_in), builtins.kindName(spec.kind), vf.bitsPerSample },
-                    );
-                }
+            if (common.validateBuiltinFormats(zapi, spec, nodes, dst_vf)) |bits| {
+                return common.fail(
+                    map_out,
+                    filter_name,
+                    "property '{s}': built-in '{s}' is unsupported on {d}-bit integer clip",
+                    .{ std.mem.span(key_z_in), spec.formatName(), bits },
+                );
             }
         }
 

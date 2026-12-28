@@ -738,3 +738,549 @@ def test_expr_builtins_with_props_spatial_luts_and_extra_bitdepths(core: vs.Core
             ["x 255 / 2.2 pow y 255 / 1.8 pow + 0.5 * 255 *"],
         ).get_frame(0)
         assert np.array_equal(plane_array(out_dyn_2d.get_frame(idx), 0), plane_array(ref, 0))
+
+
+def _scale_ref_pair(
+    mode: str,
+    in_ep: tuple,
+    out_ep: tuple,
+    src_vfs: list[vs.VideoFormat],
+    src_raw_full: list[bool],
+    dst_vf: vs.VideoFormat,
+    dst_raw_full: bool,
+    plane: int,
+) -> tuple[np.float32, np.float32]:
+    """Self-contained reference for scale_delta/scale_value/scale_mask (matches f64 -> f32 spec)."""
+
+    def ep_meta(ep):
+        kind = ep[0]
+        if kind == "clip":
+            return src_vfs[ep[1]]
+        if kind == "dst":
+            return dst_vf
+        return None
+
+    def resolve_ep(ep, partner):
+        kind = ep[0]
+        if kind == "clip":
+            vf = src_vfs[ep[1]]
+            is_flt = vf.sample_type == vs.FLOAT
+            is_full = True if (mode == "mask" or is_flt) else src_raw_full[ep[1]]
+            return (is_flt, vf.bits_per_sample, is_full)
+        if kind == "dst":
+            is_flt = dst_vf.sample_type == vs.FLOAT
+            is_full = True if (mode == "mask" or is_flt) else dst_raw_full
+            return (is_flt, dst_vf.bits_per_sample, is_full)
+        if kind == "fixed_float":
+            return (True, 32, True)
+        bits, rng = ep[1], ep[2]
+        if mode == "mask":
+            is_full = True
+        elif rng == "limited":
+            is_full = False
+        elif rng == "full":
+            is_full = True
+        elif mode == "delta":
+            if partner[0] == "clip":
+                is_full = src_raw_full[partner[1]]
+            elif partner[0] == "dst":
+                is_full = dst_raw_full
+            else:
+                is_full = False
+        else:
+            is_full = False
+        return (False, bits, is_full)
+
+    is_chroma = False
+    if mode == "value":
+        m_in = ep_meta(in_ep)
+        m_out = ep_meta(out_ep)
+        if (m_in is None or m_in.color_family != vs.RGB) and (m_out is None or m_out.color_family != vs.RGB):
+            ref_vf = m_out if m_out is not None else (m_in if m_in is not None else src_vfs[0])
+            is_chroma = ref_vf.color_family == vs.YUV and plane > 0
+
+    def span(ep_r):
+        is_flt, bits, is_full = ep_r
+        if is_flt:
+            return 1.0
+        if is_full:
+            return float((1 << bits) - 1)
+        return float((224 if is_chroma else 219) << (bits - 8))
+
+    def zero(ep_r):
+        is_flt, bits, is_full = ep_r
+        if is_flt:
+            return 0.0
+        if is_chroma:
+            return float(128 << (bits - 8))
+        if not is_full:
+            return float(16 << (bits - 8))
+        return 0.0
+
+    in_r = resolve_ep(in_ep, out_ep)
+    out_r = resolve_ep(out_ep, in_ep)
+    scale = span(out_r) / span(in_r)
+    factor = np.float32(scale)
+    bias = np.float32(0.0)
+    if mode == "value":
+        b = np.float32(zero(out_r) - zero(in_r) * scale)
+        bias = np.float32(0.0) if b == 0.0 else b
+    return factor, bias
+
+
+def _scale_ref_eval(
+    val: float,
+    mode: str,
+    in_ep: tuple,
+    out_ep: tuple,
+    src_vfs: list[vs.VideoFormat],
+    src_raw_full: list[bool],
+    dst_vf: vs.VideoFormat,
+    dst_raw_full: bool,
+    plane: int,
+) -> float:
+    """Full self-contained reference matching zexpr/vstools (f32 affine + half-to-even round + [0, peak] clamp for int out)."""
+    fac, bias = _scale_ref_pair(mode, in_ep, out_ep, src_vfs, src_raw_full, dst_vf, dst_raw_full, plane)
+    res = float(np.float32(np.float32(val) * fac + bias)) if mode == "value" else float(np.float32(np.float32(val) * fac))
+    if out_ep[0] == "clip":
+        vf = src_vfs[out_ep[1]]
+        out_bits = None if vf.sample_type == vs.FLOAT else vf.bits_per_sample
+    elif out_ep[0] == "dst":
+        out_bits = None if dst_vf.sample_type == vs.FLOAT else dst_vf.bits_per_sample
+    elif out_ep[0] == "fixed_int":
+        out_bits = out_ep[1]
+    else:
+        out_bits = None
+    if out_bits is not None:
+        peak = (1 << out_bits) - 1
+        res = float(min(max(round(res), 0), peak))
+    return res
+
+
+def test_scale_operators_float_and_int_ranges(core: vs.Core) -> None:
+    """scale_delta, scale_value, scale_mask across float raw _Range, int _Range flips, chroma, opt=0/1, k=3, varformat."""
+    # 1. Float clips carrying raw _Range=0 (limited), _Range=1 (full), and missing.
+    for fmt in (vs.YUV420PS, vs.YUV444PH, vs.RGBS, vs.GRAYS):
+        base = core.std.BlankClip(width=16, height=8, format=fmt, length=3)
+        src = _with_props(core, base, lambda n: [{"_Range": 0}, {"_Range": 1}, {}][n])
+        vf = src.format
+        default_full = vf.color_family == vs.RGB
+        raw_fulls = [False, True, default_full]
+
+        out_d = core.zexpr.Expr([src], ["10 scale_delta:8"])
+        out_v = core.zexpr.Expr([src], ["100 scale_value:8"])
+        out_m = core.zexpr.Expr([src], ["32 scale_mask:8"])
+
+        for n, rfull in enumerate(raw_fulls):
+            fd = out_d.get_frame(n)
+            fv = out_v.get_frame(n)
+            fm = out_m.get_frame(n)
+            for p in range(vf.num_planes):
+                fac_d, _ = _scale_ref_pair("delta", ("fixed_int", 8, "inherit"), ("clip", 0), [vf], [rfull], vf, rfull, p)
+                fac_v, bias_v = _scale_ref_pair("value", ("fixed_int", 8, "inherit"), ("clip", 0), [vf], [rfull], vf, rfull, p)
+                fac_m, _ = _scale_ref_pair("mask", ("fixed_int", 8, "inherit"), ("clip", 0), [vf], [rfull], vf, rfull, p)
+                exp_d = np.float32(np.float32(10.0) * fac_d)
+                exp_v = np.float32(np.float32(100.0) * fac_v + bias_v)
+                exp_m = np.float32(np.float32(32.0) * fac_m)
+                tol = 1e-3 if vf.bits_per_sample == 16 else 1e-6
+                assert abs(float(plane_array(fd, p)[0, 0]) - float(exp_d)) <= tol
+                assert abs(float(plane_array(fv, p)[0, 0]) - float(exp_v)) <= tol
+                assert abs(float(plane_array(fm, p)[0, 0]) - float(exp_m)) <= tol
+
+        # Verify explicit expected float deltas on YUV420PS limited vs full (scale_delta is luma-only):
+        if fmt == vs.YUV420PS:
+            f0 = out_d.get_frame(0)
+            f1 = out_d.get_frame(1)
+            assert abs(float(plane_array(f0, 0)[0, 0]) - (10.0 / 219.0)) < 1e-7
+            assert abs(float(plane_array(f0, 1)[0, 0]) - (10.0 / 219.0)) < 1e-7
+            assert abs(float(plane_array(f1, 0)[0, 0]) - (10.0 / 255.0)) < 1e-7
+            assert abs(float(plane_array(f1, 1)[0, 0]) - (10.0 / 255.0)) < 1e-7
+            # scale_value IS chroma-aware on U/V: (100 - 128) / 224 = -0.125
+            fv0 = out_v.get_frame(0)
+            assert abs(float(plane_array(fv0, 0)[0, 0]) - ((100.0 - 16.0) / 219.0)) < 1e-6
+            assert abs(float(plane_array(fv0, 1)[0, 0]) - ((100.0 - 128.0) / 224.0)) < 1e-6
+
+    # 2. Real resize-converted limited YUV420P8 -> YUV420PS preserves _Range=0:
+    #    luma delta matches `10 scale_delta:8` and chroma value matches `138 scale_value:8`.
+    c_a = core.std.BlankClip(width=16, height=8, format=vs.YUV420P8, color=[100, 128, 128], length=1).std.SetFrameProp("_Range", intval=0)
+    c_b = core.std.BlankClip(width=16, height=8, format=vs.YUV420P8, color=[110, 138, 128], length=1).std.SetFrameProp("_Range", intval=0)
+    f_a = c_a.resize.Point(format=vs.YUV420PS)
+    f_b = c_b.resize.Point(format=vs.YUV420PS)
+    diff_chk = core.zexpr.Expr([f_b, f_a], ["x y - 10 scale_delta:8 - abs", "x 138 scale_value:8 - abs", "0"])
+    df = diff_chk.get_frame(0)
+    assert float(plane_array(df, 0)[0, 0]) < 1e-6
+    assert float(plane_array(df, 1)[0, 0]) < 1e-6
+
+    # 3. 16-bit chroma bias toggle + auto-rounding/clamping + bare `8` limited (1:1 vstools) vs `8f` full.
+    y16 = core.std.BlankClip(width=16, height=8, format=vs.YUV444P16, length=2)
+    y16_rng = _with_props(core, y16, lambda n: {"_Range": n})
+    out_sv = core.zexpr.Expr([y16_rng], ["100 scale_value:8"])
+    out_sv_f = core.zexpr.Expr([y16_rng], ["100 scale_value:8f"])
+    # Limited (n=0): Y = (100-16)*256+4096 = 25600, U/V = (100-128)*256+32768 = 25600
+    assert int(plane_array(out_sv.get_frame(0), 0)[0, 0]) == 25600
+    assert int(plane_array(out_sv.get_frame(0), 1)[0, 0]) == 25600
+    # Full (n=1): bare `8` is limited (matches vstools): Y = 25137, U/V = 24576!
+    assert int(plane_array(out_sv.get_frame(1), 0)[0, 0]) == 25137
+    assert int(plane_array(out_sv.get_frame(1), 1)[0, 0]) == 24576
+    # Explicit `8f` on full-range 16-bit: Y = 100*257 = 25700, U/V = (100-128)*257+32768 = 25572 (bias = -128!)
+    assert int(plane_array(out_sv_f.get_frame(1), 0)[0, 0]) == 25700
+    assert int(plane_array(out_sv_f.get_frame(1), 1)[0, 0]) == 25572
+
+    # 4. Exact integer round-trip `x scale_value:x:32 scale_value:32:x` (auto-rounded & clamped!) across 8/10/12/16-bit.
+    for fmt in (vs.YUV420P8, vs.YUV420P10, vs.YUV420P12, vs.YUV420P16, vs.RGB24, vs.GRAY10):
+        base = make_clip(core, width=32, height=8, fmt=fmt, length=2, seed=(int(fmt) & 0xFFFF) + 19)
+        src = _with_props(core, base, lambda n: {"_Range": n})
+        rt = core.zexpr.Expr([src], ["x scale_value:x:32 scale_value:32:x"])
+        assert_same_clip(rt, base)
+
+    # 5. Identity folding (`x scale_value:x:x`, `x scale_delta:x:dst` same fmt) under opt=0 and opt=1,
+    #    plus `scale_delta:x:10` (on GRAY8) and `scale_delta:8` (on GRAY10) under opt=1
+    #    (factor stays f32: limited 4.0 vs full 4.0117645, rounded and clamped to [0, 1023]!).
+    g8_base = make_clip(core, width=32, height=8, fmt=vs.GRAY8, length=2, seed=711)
+    g8_rng = _with_props(core, g8_base, lambda n: {"_Range": n})
+    g10_base = make_clip(core, width=32, height=8, fmt=vs.GRAY10, length=2, seed=712)
+    g10_rng = _with_props(core, g10_base, lambda n: {"_Range": n})
+    for opt in (0, 1):
+        assert_same_clip(core.zexpr.Expr([g8_rng], ["x scale_value:x:x"], opt=opt), g8_base)
+        assert_same_clip(core.zexpr.Expr([g8_rng], ["x scale_delta:x:dst"], opt=opt), g8_base)
+        out_8to10 = core.zexpr.Expr([g8_rng], ["x scale_delta:x:10"], format=vs.GRAYS, opt=opt)
+        ref_lim = core.zexpr.Expr([g8_base[0:1]], ["x 4.0 * round 0 1023 clip"], format=vs.GRAYS, opt=opt)
+        ref_full = core.zexpr.Expr([g8_base[1:2]], [f"x {repr(float(np.float32(1023.0 / 255.0)))} * round 0 1023 clip"], format=vs.GRAYS, opt=opt)
+        assert_same_clip(out_8to10[0:1], ref_lim)
+        assert_same_clip(out_8to10[1:2], ref_full)
+
+        out_g10 = core.zexpr.Expr([g10_rng], ["50 scale_delta:8"], format=vs.GRAYS, opt=opt)
+        assert float(plane_array(out_g10.get_frame(0), 0)[0, 0]) == np.float32(200.0)
+        assert float(plane_array(out_g10.get_frame(1), 0)[0, 0]) == np.float32(201.0)
+
+    # 6. Multi-clip YUV444P8 + RGB24 with missing `_Range`: x defaults limited, y defaults full, RGB disables chroma.
+    yuv8 = core.std.BlankClip(width=16, height=8, format=vs.YUV444P8, color=[16, 128, 235], length=1)
+    rgb24 = core.std.BlankClip(width=16, height=8, format=vs.RGB24, color=[0, 0, 0], length=1)
+    out_y2r = core.zexpr.Expr([yuv8, rgb24], ["x scale_value:x:y"])
+    fy2r = out_y2r.get_frame(0)
+    # Plane 0: (16 - 16) * (255/219) = 0; Plane 2: (235 - 16) * (255/219) = 255 (RGB disables chroma).
+    assert int(plane_array(fy2r, 0)[0, 0]) == 0
+    assert int(plane_array(fy2r, 2)[0, 0]) == 255
+
+    # 7. Both-fixed endpoints default bare `8` to limited (1:1 vstools.scale_delta(0.05, 32, 8) == 11; `8f` == 13).
+    yuv_fixed = core.std.BlankClip(width=8, height=4, format=vs.YUV444PS, length=1)
+    rgb_fixed = core.std.BlankClip(width=8, height=4, format=vs.RGBS, length=1)
+    fy_fix = core.zexpr.Expr([yuv_fixed], ["0.05 scale_delta:32:8"]).get_frame(0)
+    fr_fix = core.zexpr.Expr([rgb_fixed], ["0.05 scale_delta:32:8"]).get_frame(0)
+    fr_fix_f = core.zexpr.Expr([rgb_fixed], ["0.05 scale_delta:32:8f"]).get_frame(0)
+    assert float(plane_array(fy_fix, 0)[0, 0]) == np.float32(11.0)
+    assert float(plane_array(fy_fix, 1)[0, 0]) == np.float32(11.0)
+    assert float(plane_array(fr_fix, 0)[0, 0]) == np.float32(11.0)
+    assert float(plane_array(fr_fix_f, 0)[0, 0]) == np.float32(13.0)
+
+    # 8. `f` is clip 8 (never float): 9 clips where clip 8 is GRAY16.
+    c_u8 = core.std.BlankClip(width=8, height=4, format=vs.GRAY8, color=[100], length=1).std.SetFrameProp("_Range", intval=0)
+    c_u16 = core.std.BlankClip(width=8, height=4, format=vs.GRAY16, color=[0], length=1).std.SetFrameProp("_Range", intval=0)
+    clips9 = [c_u8] * 8 + [c_u16]
+    out_f8 = core.zexpr.Expr(clips9, ["x scale_value:x:f"], format=vs.GRAY16)
+    assert int(plane_array(out_f8.get_frame(0), 0)[0, 0]) == 25600
+
+    # 9. k=3 distinct `_Range` clips (CPU dynamic fallback) + variable-format splice.
+    g16 = core.std.BlankClip(width=16, height=4, format=vs.GRAY16, length=8)
+    cx = _with_props(core, g16, lambda n: {"_Range": n & 1})
+    cy = _with_props(core, g16, lambda n: {"_Range": (n >> 1) & 1})
+    cz = _with_props(core, g16, lambda n: {"_Range": (n >> 2) & 1})
+    out_k3 = core.zexpr.Expr([cx, cy, cz], ["10 scale_delta:8:x 10 scale_delta:8:y + 10 scale_delta:8:z +"])
+    for n in range(8):
+        exp = (2570 if (n & 1) else 2560) + (2570 if ((n >> 1) & 1) else 2560) + (2570 if ((n >> 2) & 1) else 2560)
+        assert int(plane_array(out_k3.get_frame(n), 0)[0, 0]) == exp
+
+    var_parts = [
+        core.std.BlankClip(width=16, height=8, format=vs.YUV420P8, length=1).std.SetFrameProp("_Range", intval=0),
+        core.std.BlankClip(width=16, height=8, format=vs.YUV420P16, length=1).std.SetFrameProp("_Range", intval=1),
+        core.std.BlankClip(width=16, height=8, format=vs.YUV420PS, length=1).std.SetFrameProp("_Range", intval=0),
+    ]
+    var_c = core.std.Splice(var_parts, mismatch=True)
+    out_var = core.zexpr.Expr([var_c], ["10 scale_delta:8"])
+    assert int(plane_array(out_var.get_frame(0), 0)[0, 0]) == 10
+    assert int(plane_array(out_var.get_frame(1), 0)[0, 0]) == 2570
+    assert abs(float(plane_array(out_var.get_frame(2), 0)[0, 0]) - (10.0 / 219.0)) < 1e-6
+    assert abs(float(plane_array(out_var.get_frame(2), 1)[0, 0]) - (10.0 / 219.0)) < 1e-6
+
+
+def test_scale_operators_select_prop_expr_and_errors(core: vs.Core) -> None:
+    """Select, PropExpr, and syntax/bit-depth error guards for scale_* operators."""
+    g0 = core.std.BlankClip(width=8, height=4, format=vs.GRAY16, color=[100], length=2)
+    g1 = core.std.BlankClip(width=8, height=4, format=vs.GRAY16, color=[200], length=2)
+    p_rng = _with_props(core, g0, lambda n: {"_Range": n})
+
+    # Select: omitted <out> targets prop_src[0] (per-frame _Range works); scale_mask:8:dst accepted;
+    # range-dependent dst scaling rejected.
+    sel_ok = core.zexpr.Select([g0, g1], [p_rng], ["10 scale_delta:8 2565 >"])
+    assert [int(plane_array(sel_ok.get_frame(n), 0)[0, 0]) for n in range(2)] == [100, 200]
+    sel_mask = core.zexpr.Select([g0, g1], [p_rng], ["1 scale_mask:8:dst 256 >"])
+    assert int(plane_array(sel_mask.get_frame(0), 0)[0, 0]) == 200
+    for bad in ("10 scale_delta:8:dst", "10 scale_value:8:dst", "10 scale_delta:dst:8"):
+        with pytest.raises(vs.Error):
+            core.zexpr.Select([g0, g1], [p_rng], [bad])
+
+    # PropExpr: plane 0 scaling on integer and float clips with per-frame _Range + variable-format splice.
+    yps = core.std.BlankClip(width=8, height=4, format=vs.YUV420PS, length=2)
+    yps_rng = _with_props(core, yps, lambda n: {"_Range": n})
+    pe = core.zexpr.PropExpr([yps_rng], D="10 scale_delta:8", V="100 scale_value:8", M="32 scale_mask:8")
+    p0 = pe.get_frame(0).props
+    p1 = pe.get_frame(1).props
+    assert abs(p0["D"] - 10.0 / 219.0) < 1e-6
+    assert abs(p1["D"] - 10.0 / 255.0) < 1e-6
+    # Bare `8` in scale_value is always limited (1:1 vstools): (100 - 16) / 219 on both limited & full float!
+    assert abs(p0["V"] - (100.0 - 16.0) / 219.0) < 1e-6
+    assert abs(p1["V"] - (100.0 - 16.0) / 219.0) < 1e-6
+    assert abs(p0["M"] - 32.0 / 255.0) < 1e-6
+
+    # Syntax errors and >16-bit integer rejections.
+    g8 = core.std.BlankClip(width=8, height=4, format=vs.GRAY8, length=1)
+    for bad in (
+        "10 scale_mask:8l",
+        "10 scale_mask:8f",
+        "10 scale_delta:32f",
+        "10 scale_delta:08",
+        "10 scale_delta:7",
+        "10 scale_delta:17",
+        "10 scale_delta:8:16:x",
+        "10 scale_delta:8:",
+        "10 scale_delta:",
+        "10 scale_delta:y",
+    ):
+        with pytest.raises(vs.Error):
+            core.zexpr.Expr([g8], [bad])
+
+    g32 = core.std.BlankClip(width=8, height=4, format=vs.GRAY32, length=1)
+    for bad in ("10 scale_delta:8", "10 scale_value:8", "10 scale_mask:8"):
+        with pytest.raises(vs.Error):
+            core.zexpr.Expr([g32], [bad])
+    fmt24 = core.query_video_format(vs.GRAY, vs.INTEGER, 24, 0, 0)
+    g24 = core.std.BlankClip(width=8, height=4, format=fmt24.id, length=1)
+    with pytest.raises(vs.Error):
+        core.zexpr.Select([g0, g1], [g24], ["10 scale_delta:8"])
+    with pytest.raises(vs.Error):
+        core.zexpr.PropExpr([g24], D="10 scale_delta:8")
+
+
+def test_scale_operators_round_and_clamp(core: vs.Core) -> None:
+    """Verify automatic half-to-even rounding and [0, out_peak] clamping on integer <out> vs unrounded/unclamped float <out>."""
+    # 1. Fractional thresholds auto-round half-to-even on integer <out> (matching vstools).
+    # 10-bit full: 50 * (1023/255) = 200.588 -> rounds to 201 (`201 > 201` is False).
+    # 10-bit full: 10 * (1023/255) = 40.118  -> rounds to 40  (`40 < 40` is False).
+    g10_201 = core.std.BlankClip(width=8, height=4, format=vs.GRAY10, color=[201], length=1).std.SetFrameProp("_Range", intval=1)
+    g10_40 = core.std.BlankClip(width=8, height=4, format=vs.GRAY10, color=[40], length=1).std.SetFrameProp("_Range", intval=1)
+    assert int(plane_array(core.zexpr.Expr([g10_201], ["x 50 scale_delta:8 >"]).get_frame(0), 0)[0, 0]) == 0
+    assert int(plane_array(core.zexpr.Expr([g10_40], ["x 10 scale_delta:8 <"]).get_frame(0), 0)[0, 0]) == 0
+
+    # 8-bit limited: 0.05 * 219 = 10.95 -> rounds to 11 (`11 > 11` is False);
+    # identity-format fractional consts round half-to-even (`1.5 -> 2`, `2.5 -> 2`).
+    g8_11 = core.std.BlankClip(width=8, height=4, format=vs.GRAY8, color=[11], length=1).std.SetFrameProp("_Range", intval=0)
+    assert int(plane_array(core.zexpr.Expr([g8_11], ["x 0.05 scale_delta:32 >"]).get_frame(0), 0)[0, 0]) == 0
+    assert int(plane_array(core.zexpr.Expr([g8_11], ["1.5 scale_delta:8"]).get_frame(0), 0)[0, 0]) == 2
+    assert int(plane_array(core.zexpr.Expr([g8_11], ["2.5 scale_delta:8"]).get_frame(0), 0)[0, 0]) == 2
+
+    # Variable-format PropExpr: integer frame rounds (`11`), float frame stays unrounded (`0.05`).
+    gs_0 = core.std.BlankClip(width=8, height=4, format=vs.GRAYS, length=1).std.SetFrameProp("_Range", intval=0)
+    pe_var = core.zexpr.PropExpr([core.std.Splice([g8_11, gs_0], mismatch=True)], V="0.05 scale_delta:32")
+    assert pe_var.get_frame(0).props["V"] == 11
+    assert abs(pe_var.get_frame(1).props["V"] - 0.05) < 1e-6
+
+    # Select rounds integer prop_src output (`50 scale_delta:8` on GRAY10 full == 201).
+    g10_0 = core.std.BlankClip(width=8, height=4, format=vs.GRAY10, color=[10], length=1)
+    g10_1 = core.std.BlankClip(width=8, height=4, format=vs.GRAY10, color=[20], length=1)
+    sel_r = core.zexpr.Select([g10_0, g10_1], [g10_201], ["50 scale_delta:8 201 ="])
+    assert int(plane_array(sel_r.get_frame(0), 0)[0, 0]) == 20
+
+    # 2. Automatic `[0, out_peak]` clamping on integer `<out>` vs unrounded/unclamped float `<out>`.
+    g16_lim = core.std.BlankClip(width=8, height=4, format=vs.GRAY16, color=[10000], length=1).std.SetFrameProp("_Range", intval=0)
+    g16_full = core.std.BlankClip(width=8, height=4, format=vs.GRAY16, color=[10000], length=1).std.SetFrameProp("_Range", intval=1)
+    # Negative delta clamps to 0 on integer `<out>` (1:1 vstools), stays negative on float `<out>`.
+    assert int(plane_array(core.zexpr.Expr([g16_lim], ["x -10 scale_delta:8 +"]).get_frame(0), 0)[0, 0]) == 10000
+    assert abs(float(plane_array(core.zexpr.Expr([gs_0], ["-10 scale_delta:8"]).get_frame(0), 0)[0, 0]) - (-10.0 / 219.0)) < 1e-6
+
+    # Out-of-range scale_value and scale_mask auto-clamp to `[0, 65535]` on 16-bit `<out>` even when writing to GRAYS!
+    for clip, r_full in ((g16_lim, False), (g16_full, True)):
+        assert float(plane_array(core.zexpr.Expr([clip], ["-5 scale_value:8"], format=vs.GRAYS).get_frame(0), 0)[0, 0]) == 0.0
+        assert float(plane_array(core.zexpr.Expr([clip], ["300 scale_value:8"], format=vs.GRAYS).get_frame(0), 0)[0, 0]) == 65535.0
+        assert float(plane_array(core.zexpr.Expr([clip], ["-1 scale_mask:8"], format=vs.GRAYS).get_frame(0), 0)[0, 0]) == 0.0
+        assert float(plane_array(core.zexpr.Expr([clip], ["2.0 scale_mask:32"], format=vs.GRAYS).get_frame(0), 0)[0, 0]) == 65535.0
+        # Bare `scale_value:8` matches vstools 1:1 (25137 full, 25600 limited):
+        exp_100 = 25137 if r_full else 25600
+        assert int(plane_array(core.zexpr.Expr([clip], ["100 scale_value:8"]).get_frame(0), 0)[0, 0]) == exp_100
+
+    # PropExpr variable-format clamping: integer frame clamps to `[0, 255]`, float frame stays unclamped.
+    pe_clamp = core.zexpr.PropExpr([core.std.Splice([g8_11, gs_0], mismatch=True)], Lo="-5 scale_value:8", Hi="300 scale_value:8")
+    assert pe_clamp.get_frame(0).props["Lo"] == 0 and pe_clamp.get_frame(0).props["Hi"] == 255
+    assert pe_clamp.get_frame(1).props["Lo"] < 0.0 and pe_clamp.get_frame(1).props["Hi"] > 1.0
+
+
+def test_scale_operators_full_format_matrix_and_edge_cases(core: vs.Core) -> None:
+    """Exhaustive integer matrix, OOR 10-bit identity clamp, float->int dst, clip->fixed, per-pixel clamp, Select chroma, dynamic GRAY32."""
+    # 1. Out-of-range 10-bit storage pixel (`2000` in uint16) on identity `x scale_value:x:x` / `x scale_delta:x:x`
+    #    must clamp to 1023 (writing to GRAYS proves the scale op clamped it, not integer frame store).
+    g10_oor = core.std.BlankClip(width=16, height=4, format=vs.GRAY10, length=1).std.SetFrameProp("_Range", intval=0)
+
+    def write_oor(n: int, f: vs.VideoFrame) -> vs.VideoFrame:
+        out = f.copy()
+        arr = np.asarray(out[0])
+        arr[:, :8] = 2000
+        arr[:, 8:] = 500
+        return out
+
+    g10_oor = g10_oor.std.ModifyFrame(g10_oor, write_oor)
+    for opt in (0, 1):
+        for expr in ("x scale_value:x:x", "x scale_delta:x:x", "x scale_mask:x:x"):
+            arr = plane_array(core.zexpr.Expr([g10_oor], [expr], format=vs.GRAYS, opt=opt).get_frame(0), 0)
+            assert np.all(arr[:, :8] == 1023.0), f"OOR 10-bit pixel not clamped for {expr} opt={opt}"
+            assert np.all(arr[:, 8:] == 500.0)
+
+    # 2. Integer format matrix across bit depths 8/9/10/12/14/16, GRAY/YUV/RGB, _Range {0, 1, None, -1, 2} & legacy _ColorRange.
+    prop_cases = [
+        ({"_Range": 0}, False),
+        ({"_Range": 1}, True),
+        ({}, None),
+        ({"_Range": -1}, None),
+        ({"_Range": 2}, None),
+        ({"_ColorRange": 1}, False),
+        ({"_ColorRange": 0}, True),
+    ]
+    int_fmts = (
+        vs.GRAY8, vs.GRAY9, vs.GRAY10, vs.GRAY12, vs.GRAY14, vs.GRAY16,
+        vs.YUV420P8, vs.YUV420P10, vs.YUV420P12, vs.YUV420P16,
+        vs.RGB24, vs.RGB48,
+    )
+    expr_cases = [
+        ("delta", ("fixed_int", 8, "inherit"), -10, "-10 scale_delta:8"),
+        ("delta", ("fixed_int", 8, "inherit"), 50, "50 scale_delta:8"),
+        ("delta", ("fixed_int", 8, "limited"), 50, "50 scale_delta:8l"),
+        ("delta", ("fixed_int", 8, "full"), 50, "50 scale_delta:8f"),
+        ("delta", ("fixed_float",), 0.37, "0.37 scale_delta:32"),
+        ("value", ("fixed_int", 8, "inherit"), -5, "-5 scale_value:8"),
+        ("value", ("fixed_int", 8, "inherit"), 100, "100 scale_value:8"),
+        ("value", ("fixed_int", 8, "full"), 100, "100 scale_value:8f"),
+        ("value", ("fixed_int", 16, "limited"), 30000, "30000 scale_value:16l"),
+        ("value", ("fixed_float",), 0.37, "0.37 scale_value:32"),
+        ("mask", ("fixed_int", 8, "inherit"), 300, "300 scale_mask:8"),
+        ("mask", ("fixed_float",), 0.37, "0.37 scale_mask:32"),
+    ]
+    for fmt in int_fmts:
+        base = core.std.BlankClip(width=8, height=4, format=fmt, length=len(prop_cases))
+        src = _with_props(core, base, lambda n: prop_cases[n][0])
+        vf = src.format
+        default_full = vf.color_family == vs.RGB
+        flt_fmt = vs.GRAYS if vf.color_family == vs.GRAY else (vs.RGBS if vf.color_family == vs.RGB else vs.YUV420PS)
+        for mode, in_ep, val, expr in expr_cases:
+            out = core.zexpr.Expr([src], [expr], format=flt_fmt)
+            for n, (_, r_exp) in enumerate(prop_cases):
+                rfull = default_full if r_exp is None else r_exp
+                fr = out.get_frame(n)
+                for p in range(vf.num_planes):
+                    exp = _scale_ref_eval(val, mode, in_ep, ("clip", 0), [vf], [rfull], vf, rfull, p)
+                    got = float(plane_array(fr, p)[0, 0])
+                    assert got == exp, f"{fmt.name} n={n} p={p} {expr!r}: got={got} exp={exp}"
+
+    # 3. Float src0 -> integer dst (`format=vs.YUV420P16`) exercising `uses_dst_range` RangeVariants.
+    yps_base = make_clip(core, width=16, height=8, fmt=vs.YUV420PS, length=3, seed=941)
+    yps_rng = _with_props(core, yps_base, lambda n: [{"_Range": 0}, {"_Range": 1}, {}][n])
+    out_f2i_sv = core.zexpr.Expr([yps_rng], ["x scale_value:x:dst"], format=vs.YUV420P16)
+    out_f2i_sd8 = core.zexpr.Expr([yps_rng], ["10 scale_delta:8:dst"], format=vs.YUV420P16)
+    out_f2i_sd32 = core.zexpr.Expr([yps_rng], ["0.05 scale_delta:32:dst"], format=vs.YUV420P16)
+    dst_vf = out_f2i_sv.format
+    for n, rfull in enumerate((False, True, False)):
+        f_sd8 = out_f2i_sd8.get_frame(n)
+        f_sd32 = out_f2i_sd32.get_frame(n)
+        assert int(plane_array(f_sd8, 0)[0, 0]) == (2570 if rfull else 2560)
+        assert int(plane_array(f_sd32, 0)[0, 0]) == (round(0.05 * 65535) if rfull else round(0.05 * 56064))
+        assert int(plane_array(f_sd32, 1)[0, 0]) == (round(0.05 * 65535) if rfull else round(0.05 * 56064))
+        # Compare `x scale_value:x:dst` pixel-for-pixel against explicit affine + round + clamp.
+        lit_exprs = []
+        for p in range(3):
+            fac, bias = _scale_ref_pair("value", ("clip", 0), ("dst",), [yps_base.format], [rfull], dst_vf, rfull, p)
+            lit_exprs.append(f"x {repr(float(fac))} * {repr(float(bias))} + round 0 65535 clip")
+        assert_same_clip(out_f2i_sv[n : n + 1], core.zexpr.Expr([yps_base[n : n + 1]], lit_exprs, format=vs.YUV420P16))
+
+    # 4. Reverse direction `clip -> fixed`: `x scale_value:x:8`, `x scale_value:x:8f`, `x scale_delta:x:8`, `x scale_mask:x:8`, `x scale_delta:x:32`.
+    y16_b = make_clip(core, width=32, height=8, fmt=vs.YUV420P16, length=2, seed=942)
+    y16_r = _with_props(core, y16_b, lambda n: {"_Range": n})
+    for mode, ep_spec, expr in (
+        ("value", ("fixed_int", 8, "inherit"), "x scale_value:x:8"),
+        ("value", ("fixed_int", 8, "full"), "x scale_value:x:8f"),
+        ("delta", ("fixed_int", 8, "inherit"), "x scale_delta:x:8"),
+        ("mask", ("fixed_int", 8, "inherit"), "x scale_mask:x:8"),
+        ("delta", ("fixed_float",), "x scale_delta:x:32"),
+        ("mask", ("fixed_float",), "x scale_mask:x:32"),
+    ):
+        out_rev = core.zexpr.Expr([y16_r], [expr], format=vs.YUV420PS)
+        for n in (0, 1):
+            rfull = bool(n)
+            lit_exprs = []
+            for p in range(3):
+                fac, bias = _scale_ref_pair(mode, ("clip", 0), ep_spec, [y16_b.format], [rfull], y16_b.format, rfull, p)
+                tail = " round 0 255 clip" if ep_spec[0] == "fixed_int" else ""
+                if mode == "value":
+                    lit_exprs.append(f"x {repr(float(fac))} * {repr(float(bias))} +{tail}")
+                else:
+                    lit_exprs.append(f"x {repr(float(fac))} *{tail}")
+            assert_same_clip(out_rev[n : n + 1], core.zexpr.Expr([y16_b[n : n + 1]], lit_exprs, format=vs.YUV420PS))
+
+    # Reverse from float limited/full clip -> fixed 8 (`x scale_delta:x:8` reads float raw _Range!).
+    out_f2i8 = core.zexpr.Expr([yps_rng[:2]], ["0.05 scale_delta:x:8"], format=vs.YUV420PS)
+    assert float(plane_array(out_f2i8.get_frame(0), 0)[0, 0]) == 11.0
+    assert float(plane_array(out_f2i8.get_frame(1), 0)[0, 0]) == 13.0
+
+    # 5. Non-constant per-pixel runtime round + clamp on CPU JIT and 1D LUT (not constant-folded!).
+    g8_noise = make_clip(core, width=65, height=8, fmt=vs.GRAY8, length=2, seed=943)
+    g8_noise_r = _with_props(core, g8_noise, lambda n: {"_Range": n})
+    g16_noise = make_clip(core, width=65, height=8, fmt=vs.GRAY16, length=2, seed=944)
+    g16_noise_r = _with_props(core, g16_noise, lambda n: {"_Range": n})
+    # `x 100 - scale_delta:8:16` produces negative inputs for x < 100 -> must clamp to 0 per pixel!
+    out_pp1 = core.zexpr.Expr([g8_noise_r], ["x 100 - scale_delta:x:16"], format=vs.GRAYS)
+    assert_same_clip(out_pp1[0:1], core.zexpr.Expr([g8_noise[0:1]], ["x 100 - 256.0 * round 0 65535 clip"], format=vs.GRAYS))
+    assert_same_clip(out_pp1[1:2], core.zexpr.Expr([g8_noise[1:2]], ["x 100 - 257.0 * round 0 65535 clip"], format=vs.GRAYS))
+    # `x 2 * scale_value:x:10` overflows >1023 for upper half of x -> must clamp to 1023 per pixel!
+    out_pp2 = core.zexpr.Expr([g16_noise_r], ["x 2 * scale_value:x:10"], format=vs.GRAYS)
+    for n in (0, 1):
+        fac, bias = _scale_ref_pair("value", ("clip", 0), ("fixed_int", 10, "inherit"), [g16_noise.format], [bool(n)], g16_noise.format, bool(n), 0)
+        ref = core.zexpr.Expr([g16_noise[n : n + 1]], [f"x 2 * {repr(float(fac))} * {repr(float(bias))} + round 0 1023 clip"], format=vs.GRAYS)
+        assert_same_clip(out_pp2[n : n + 1], ref)
+    # `x 0.5 + scale_mask:x:x` on GRAY8: non-integer expression on identity format rounds half-to-even and clamps 255.5 -> 255!
+    out_pp3 = core.zexpr.Expr([g8_noise[:1]], ["x 0.5 + scale_mask:x:x"], format=vs.GRAYS)
+    assert_same_clip(out_pp3, core.zexpr.Expr([g8_noise[:1]], ["x 0.5 + round 0 255 clip"], format=vs.GRAYS))
+
+    # 6. Select per-plane chroma (`100 scale_value:8` on full YUV444P16: Y=25137 > 25000 -> clip 1, U/V=24576 -> clip 0)
+    #    plus fixed-int clamp and fixed-float unrounded in Select.
+    c0_yuv = core.std.BlankClip(width=8, height=4, format=vs.YUV444P16, color=[10, 20, 30], length=1)
+    c1_yuv = core.std.BlankClip(width=8, height=4, format=vs.YUV444P16, color=[110, 120, 130], length=1)
+    p_yuv_full = c0_yuv.std.SetFrameProp("_Range", intval=1)
+    sel_chr = core.zexpr.Select([c0_yuv, c1_yuv], [p_yuv_full], ["100 scale_value:8 25000 >"])
+    f_sc = sel_chr.get_frame(0)
+    assert int(plane_array(f_sc, 0)[0, 0]) == 110  # Y: 25137 > 25000 -> clip 1
+    assert int(plane_array(f_sc, 1)[0, 0]) == 20   # U: 24576 <= 25000 -> clip 0
+    assert int(plane_array(f_sc, 2)[0, 0]) == 30   # V: 24576 <= 25000 -> clip 0
+    sel_fi = core.zexpr.Select([c0_yuv, c1_yuv], [p_yuv_full], ["-5 scale_delta:8:16 0 = 300 scale_value:8:8 255 = and"])
+    assert int(plane_array(sel_fi.get_frame(0), 0)[0, 0]) == 110
+    sel_ff = core.zexpr.Select(
+        [c0_yuv, c1_yuv],
+        [p_yuv_full],
+        ["10 scale_delta:8:32 0.045 > 10 scale_delta:8:32 0.046 < and 10 scale_delta:8f:32 0.039 > and 10 scale_delta:8f:32 0.04 < and"],
+    )
+    assert int(plane_array(sel_ff.get_frame(0), 0)[0, 0]) == 110
+
+    # 7. Dynamic GRAY32 frame arriving at runtime in variable-format Expr and PropExpr raises clean vs.Error naming `scale_delta`.
+    g8_1 = core.std.BlankClip(width=8, height=4, format=vs.GRAY8, length=1)
+    g32_1 = core.std.BlankClip(width=8, height=4, format=vs.GRAY32, length=1)
+    var_32 = core.std.Splice([g8_1, g32_1], mismatch=True)
+    out_v32 = core.zexpr.Expr([var_32], ["10 scale_delta:8"])
+    assert int(plane_array(out_v32.get_frame(0), 0)[0, 0]) == 10
+    with pytest.raises(vs.Error, match="scale_delta"):
+        out_v32.get_frame(1)
+    pe_v32 = core.zexpr.PropExpr([var_32], D="10 scale_delta:8")
+    assert pe_v32.get_frame(0).props["D"] == 10
+    with pytest.raises(vs.Error, match="scale_delta"):
+        pe_v32.get_frame(1)
+
+    # 8. Fixed-endpoint scale_* writing to GRAY32 dst (32-bit int output must not overflow peak shift or skip clamp).
+    for opt in (0, 1):
+        out_32 = core.zexpr.Expr([g8_1], ["10 scale_delta:8:16"], format=vs.GRAY32, opt=opt)
+        assert int(plane_array(out_32.get_frame(0), 0)[0, 0]) == 2560
+        out_32_cl = core.zexpr.Expr([g8_1], ["300 scale_value:8:8"], format=vs.GRAY32, opt=opt)
+        assert int(plane_array(out_32_cl.get_frame(0), 0)[0, 0]) == 255

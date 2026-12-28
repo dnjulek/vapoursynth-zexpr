@@ -551,21 +551,23 @@ fn exprGetFrameDynamic(
 
     var full_buf: common.Scratch(bool, 32) = .{};
     defer full_buf.deinit();
-    const clip_is_full: []bool = if (any_builtins) full_buf.get(n_clips) orelse return frameOom(zapi) else &.{};
-    var dst_is_full = true;
+    const clip_raw_full: []bool = if (any_builtins) full_buf.get(n_clips) orelse return frameOom(zapi) else &.{};
+    var dst_raw_full = true;
 
     if (any_builtins) {
         for (0..n_clips) |ci| {
-            clip_is_full[ci] = if (frame_vfs[ci].sampleType == .Float)
-                true
-            else
-                common.readFrameIsFullRange(zapi, zapi.vsapi.getFramePropertiesRO.?(src_frames[ci]), frame_vfs[ci]);
+            clip_raw_full[ci] = common.readFrameRawIsFullRange(
+                zapi,
+                zapi.vsapi.getFramePropertiesRO.?(src_frames[ci]),
+                frame_vfs[ci],
+            );
         }
-        // E2: Always resolve dst's `_Range` using `dst_vf`, even when clip 0 is float.
-        dst_is_full = if (dst_vf.sampleType == .Float)
-            true
-        else
-            common.readFrameIsFullRange(zapi, zapi.vsapi.getFramePropertiesRO.?(src_frames[0]), dst_vf);
+        // Always resolve dst's raw `_Range` using `dst_vf`, even when clip 0 or dst is float.
+        dst_raw_full = common.readFrameRawIsFullRange(
+            zapi,
+            zapi.vsapi.getFramePropertiesRO.?(src_frames[0]),
+            dst_vf,
+        );
     }
 
     for (0..num_planes) |p| {
@@ -582,23 +584,22 @@ fn exprGetFrameDynamic(
 
         if (specs.len > 0) {
             for (0..n_clips) |ci| {
-                src_metas[ci] = common.clipMetaFromVi(frame_vfs[ci], @intCast(p), clip_is_full[ci]) orelse {
+                src_metas[ci] = common.clipMetaFromVi(frame_vfs[ci], @intCast(p), clip_raw_full[ci]) orelse {
                     setFilterErrorFmt(zapi, "plane {d}: unsupported clip {d} color family", .{ p, ci });
                     return null;
                 };
             }
-            const dst_meta = common.clipMetaFromVi(dst_vf, @intCast(p), dst_is_full) orelse {
+            const dst_meta = common.clipMetaFromVi(dst_vf, @intCast(p), dst_raw_full) orelse {
                 setFilterErrorFmt(zapi, "plane {d}: unsupported output color family", .{p});
                 return null;
             };
             for (specs, 0..) |spec, si| {
                 resolved_vals[si] = builtins.resolveOne(spec, src_metas, dst_meta) catch |err| switch (err) {
                     error.UnsupportedIntBitDepthConstant => {
-                        // E3: Name both plane and constant when rejecting >16-bit integer built-ins per frame.
                         setFilterErrorFmt(
                             zapi,
-                            "plane {d}: built-in constant '{s}' is unsupported on >16-bit integer clips",
-                            .{ p, @tagName(spec.kind) },
+                            "plane {d}: built-in '{s}' is unsupported on >16-bit integer clips",
+                            .{ p, spec.formatName() },
                         );
                         return null;
                     },
@@ -771,7 +772,7 @@ fn exprGetFrame(
                                 var mask: usize = 0;
                                 for (0..rv.clip_count) |bi| {
                                     const fprops = zapi.vsapi.getFramePropertiesRO.?(src_frames[rv.clip_ids[bi]]);
-                                    if (common.readFrameIsFullRange(zapi, fprops, rv.clip_fmts[bi])) {
+                                    if (common.readFrameRawIsFullRange(zapi, fprops, rv.clip_fmts[bi])) {
                                         mask |= (@as(usize, 1) << @intCast(bi));
                                     }
                                 }
@@ -1319,10 +1320,33 @@ fn createImpl(
 
             const specs = parsed_progs[p].?.builtins.items;
             if (specs.len > 0) {
-                // D7: Deduplicate integer `_Range`-dependent clip IDs (`x:` and `dst:` share clip 0's single bit).
+                // Build full clip metadata before range-clip counting so invariant/identity scale
+                // specs (e.g. `scale_value:x:x`) do not allocate unnecessary RangeVariants.
+                for (nodes, 0..) |node, ci| {
+                    const vf = zapi.getVideoInfo(node).format;
+                    src_metas[ci] = common.clipMetaFromVi(vf, @intCast(p), true) orelse {
+                        return common.fail(map_out, filter_name, "plane {d}: unsupported clip {d} color family", .{ p, ci });
+                    };
+                }
+                const dst_meta = common.clipMetaFromVi(out_vi.format, @intCast(p), true) orelse {
+                    return common.fail(map_out, filter_name, "plane {d}: unsupported output color family", .{p});
+                };
+
+                // Deduplicate `_Range`-dependent clip IDs (`x:` and `dst:` share clip 0's single bit
+                // because `Expr` guarantees matching clip 0 and output color families).
                 var rc: PlaneRangeClips = .{};
                 for (specs) |spec| {
-                    if (builtins.rangeClipId(spec, src_fmts, dst_fmt)) |cid| {
+                    const rlist = builtins.rangeClipIds(spec, src_metas, dst_meta) catch |err| switch (err) {
+                        error.UnsupportedIntBitDepthConstant => {
+                            return common.fail(
+                                map_out,
+                                filter_name,
+                                "plane {d}: built-in '{s}' is unsupported on >16-bit integer clips",
+                                .{ p, spec.formatName() },
+                            );
+                        },
+                    };
+                    for (rlist.slice()) |cid| {
                         var seen = false;
                         for (rc.ids[0..rc.count]) |existing| {
                             if (existing == cid) {
@@ -1332,7 +1356,7 @@ fn createImpl(
                         }
                         if (!seen) {
                             if (rc.count >= 2) {
-                                // Phase C: k > 2 distinct integer `_Range` clips fall through to dynamic mode.
+                                // k > 2 distinct `_Range` clips fall through to dynamic mode.
                                 use_dynamic = true;
                             } else {
                                 rc.ids[rc.count] = cid;
@@ -1343,15 +1367,6 @@ fn createImpl(
                 }
                 plane_range_clips[p] = rc;
 
-                for (nodes, 0..) |node, ci| {
-                    const vf = zapi.getVideoInfo(node).format;
-                    src_metas[ci] = common.clipMetaFromVi(vf, @intCast(p), true) orelse {
-                        return common.fail(map_out, filter_name, "plane {d}: unsupported clip {d} color family", .{ p, ci });
-                    };
-                }
-                const dst_meta = common.clipMetaFromVi(out_vi.format, @intCast(p), true) orelse {
-                    return common.fail(map_out, filter_name, "plane {d}: unsupported output color family", .{p});
-                };
                 const rb = try allocator.alloc(builtins.BuiltinVal, specs.len);
                 resolved_builtins[p] = rb;
                 for (specs, 0..) |spec, si| {
@@ -1360,8 +1375,8 @@ fn createImpl(
                             return common.fail(
                                 map_out,
                                 filter_name,
-                                "plane {d}: built-in constant '{s}' is unsupported on >16-bit integer clips",
-                                .{ p, @tagName(spec.kind) },
+                                "plane {d}: built-in '{s}' is unsupported on >16-bit integer clips",
+                                .{ p, spec.formatName() },
                             );
                         },
                     };
@@ -1383,18 +1398,14 @@ fn createImpl(
 
                 const rc = plane_range_clips[p];
                 if (rc.count > 0) {
-                    // C1 + F2 + E2: Precompile all `2^k` limited/full variants in Create (`0` locks / `0` compiles in getFrame).
+                    // Precompile all `2^k` limited/full variants in Create (`0` locks / `0` compiles in getFrame).
                     const specs = parsed_progs[p].?.builtins.items;
                     const rv = try allocator.create(RangeVariants);
                     rv.* = .{ .clip_count = rc.count };
                     for (0..rc.count) |bi| {
                         const cid = rc.ids[bi];
                         rv.clip_ids[bi] = cid;
-                        // E2: When clip 0 is float and dst is integer, clip 0's shared bit must read `_Range` using dst's integer format.
-                        rv.clip_fmts[bi] = if (cid == 0 and src_fmts[0].is_float)
-                            out_vi.format
-                        else
-                            zapi.getVideoInfo(nodes[cid]).format;
+                        rv.clip_fmts[bi] = zapi.getVideoInfo(nodes[cid]).format;
                     }
                     errdefer {
                         rv.deinit(allocator, &global_plane_cache);
@@ -1404,23 +1415,26 @@ fn createImpl(
                     const n_variants: usize = @as(usize, 1) << @intCast(rc.count);
                     for (0..n_variants) |mask| {
                         for (nodes, 0..) |node, ci| {
-                            var is_full = true;
+                            const vf = zapi.getVideoInfo(node).format;
+                            const cf = common.colorFamilyFromVs(vf.colorFamily) orelse .gray;
+                            var raw_full = (cf == .rgb);
                             for (0..rc.count) |bi| {
                                 if (rv.clip_ids[bi] == ci) {
-                                    is_full = ((mask >> @intCast(bi)) & 1) != 0;
+                                    raw_full = ((mask >> @intCast(bi)) & 1) != 0;
                                     break;
                                 }
                             }
-                            src_metas[ci] = common.clipMetaFromVi(zapi.getVideoInfo(node).format, @intCast(p), is_full).?;
+                            src_metas[ci] = common.clipMetaFromVi(vf, @intCast(p), raw_full).?;
                         }
-                        var dst_full = true;
+                        const dst_cf = common.colorFamilyFromVs(out_vi.format.colorFamily) orelse .gray;
+                        var dst_raw_full = (dst_cf == .rgb);
                         for (0..rc.count) |bi| {
                             if (rv.clip_ids[bi] == 0) {
-                                dst_full = ((mask >> @intCast(bi)) & 1) != 0;
+                                dst_raw_full = ((mask >> @intCast(bi)) & 1) != 0;
                                 break;
                             }
                         }
-                        const dst_meta = common.clipMetaFromVi(out_vi.format, @intCast(p), dst_full).?;
+                        const dst_meta = common.clipMetaFromVi(out_vi.format, @intCast(p), dst_raw_full).?;
 
                         builtins.resolveAll(specs, src_metas, dst_meta, resolved_builtins[p]) catch unreachable;
                         var vkey = plane_keys[p];
@@ -1539,27 +1553,13 @@ fn createImpl(
 
         // Reject statically knowable >16-bit integer built-in targets in Create.
         for (prog.builtins.items) |spec| {
-            const target_vf: vs.VideoFormat = switch (spec.target) {
-                .clip => |cid| zapi.getVideoInfo(nodes[cid]).format,
-                .dst => out_vi.format,
-            };
-            if (target_vf.colorFamily != .Undefined) {
-                if (common.colorFamilyFromVs(target_vf.colorFamily) == null) {
-                    return common.fail(
-                        map_out,
-                        filter_name,
-                        "plane {d}: unsupported color family for built-in constant '{s}'",
-                        .{ p, @tagName(spec.kind) },
-                    );
-                }
-                if (target_vf.sampleType == .Integer and target_vf.bitsPerSample > 16) {
-                    return common.fail(
-                        map_out,
-                        filter_name,
-                        "plane {d}: built-in constant '{s}' is unsupported on >16-bit integer clips",
-                        .{ p, @tagName(spec.kind) },
-                    );
-                }
+            if (common.validateBuiltinFormats(zapi, spec, nodes, out_vi.format) != null) {
+                return common.fail(
+                    map_out,
+                    filter_name,
+                    "plane {d}: built-in '{s}' is unsupported on >16-bit integer clips",
+                    .{ p, spec.formatName() },
+                );
             }
         }
 

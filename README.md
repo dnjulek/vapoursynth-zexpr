@@ -63,6 +63,7 @@ Atomic frame-property editor in `akarin` style (`dict=lambda: {...}`, exact `int
 | `width`, `height` | All | Current plane dimensions in `Expr`; full clip dimensions in `Select`/`PropExpr` |
 | `pi` | All | `3.14159265...` (`f32`) |
 | `range_min`, `range_max`, `range_size`, `mask_max`, `neutral`, `plane_min`, `plane_max` | All | Format and range built-in constants. Accept bare `<const>` (clip `0`), `<clip>:<const>` (`x`..`w`, `srcN`), or `dst:<const>`. `plane_min`/`plane_max` read each frame's `_Range` (`dst:` reads clip `0`'s props with `dst`'s format; integer clips without `_Range` default to limited range, so masks should use `mask_max` or `range_max`). In `Select`, bare and `<clip>:` constants use `prop_src`'s format (use `dst:` for `clip_src`'s format), and `dst:plane_min`/`dst:plane_max` are rejected. |
+| `scale_delta:<in>[:<out>]`, `scale_value:<in>[:<out>]`, `scale_mask:<in>[:<out>]` | All | Unary bit-depth/range scaling operators (`<out>` defaults to `x`, i.e. clip `0`). Endpoints: clip (`x`..`w`, `srcN`; `f` is clip `8`), `dst`, `32` (float), or `8`..`16` (optional `l`/`f` suffix on `scale_delta`/`scale_value`). `scale_delta` and `scale_value` read per-frame `_Range`; `scale_mask` is always full range (see details below). |
 
 ### Numeric Literals
 
@@ -109,6 +110,11 @@ Atomic frame-property editor in `akarin` style (`dict=lambda: {...}`, exact `int
 | `x asin` | Arcsine `asin(x)` in `[-pi/2, pi/2]` (`NaN` for `\|x\| > 1`) |
 | `x acos` | Arccosine `acos(x)` in `[0, pi]` (`NaN` for `\|x\| > 1`) |
 | `y x atan2` | Two-argument arctangent `atan2(y, x)` in `[-pi, pi]` (`0` at `(0, 0)`) |
+| `v scale_delta:<in>[:<out>]` | Linear span scaling `v * (span_out / span_in)` using luma span (`219` limited) on all planes. Unqualified `8`..`16` inherits the paired clip's raw `_Range`. |
+| `v scale_value:<in>[:<out>]` | Offset-aware affine scaling `(v - zero_in) * (span_out / span_in) + zero_out` (uses chroma span/offset on YUV U/V). Unqualified `8`..`16` defaults to limited (`8f`..`16f` for full). |
+| `v scale_mask:<in>[:<out>]` | Full-range mask scaling `v * (peak_full_out / peak_full_in)` (always full range, rejects `l`/`f`). |
+
+For all three `scale_*` operators, integer `<out>` rounds half-to-even and clamps to `[0, (1 << out_bits) - 1]`, while float `<out>` stays unrounded/unclamped `f32`. Under `opt=1`, an integer `<out>` gives an `i32`, so products of 16-bit results can wrap; use `opt=0` for those. In `Select`, `x` refers to `prop_src[0]` and range-dependent `dst` scaling is rejected; in `PropExpr`, evaluation is always plane `0`.
 
 ---
 
@@ -152,6 +158,10 @@ norm = core.zexpr.Expr(
     ["plane_min plane_max x linstep dst:plane_max dst:plane_min - * dst:plane_min +"],
     format=vs.YUV420P16,
 )
+
+# Per-frame _Range-aware threshold & pixel rescaling (works on 8..16-bit and float clips)
+diff_mask = core.zexpr.Expr([clip_a, clip_b], ["x y - abs 10 scale_delta:8 > mask_max 0 ?"])
+rescaled = core.zexpr.Expr([clip], ["x scale_value:x:dst"], format=vs.YUV420P16)
 
 # Multi-clip blend across different bit depths
 # (bare `range_max` is shorthand for `x:range_max`, i.e. clip 0; `y:` targets clip 1; `dst:` targets the output)

@@ -984,7 +984,7 @@ test "PlaneCache resolved_builtins isolation, D5 i32_val distinction, and Phase 
 
     // 4. Phase A LUT sharing (C11/D3): costly 1D u16 gamma `x range_max / 2.2 pow range_max *`
     // builds a dimension-free LUT on Y (32x16) and hits on U/V (16x8) with identical `[65535]`.
-    const y16_meta: builtins_mod.ClipMeta = .{ .is_float = false, .bits_per_sample = 16, .color_family = .yuv, .plane_idx = 0, .is_full_range = false };
+    const y16_meta: builtins_mod.ClipMeta = .{ .is_float = false, .bits_per_sample = 16, .color_family = .yuv, .plane_idx = 0, .is_full_range = false, .raw_is_full_range = false };
     const u16_rmax = [_]builtins_mod.BuiltinVal{try builtins_mod.resolveMeta(.range_max, y16_meta)};
     const k_lut_dimfree: Key = .{
         .expr = "x range_max / 2.2 pow range_max *",
@@ -1014,8 +1014,8 @@ test "PlaneCache resolved_builtins isolation, D5 i32_val distinction, and Phase 
     try std.testing.expectEqual(e_y, e_uv);
 
     // Confirm JIT isolation on Y vs U/V in f32 too.
-    const y_meta: builtins_mod.ClipMeta = .{ .is_float = true, .bits_per_sample = 32, .color_family = .yuv, .plane_idx = 0, .is_full_range = true };
-    const uv_meta: builtins_mod.ClipMeta = .{ .is_float = true, .bits_per_sample = 32, .color_family = .yuv, .plane_idx = 1, .is_full_range = true };
+    const y_meta: builtins_mod.ClipMeta = .{ .is_float = true, .bits_per_sample = 32, .color_family = .yuv, .plane_idx = 0, .is_full_range = true, .raw_is_full_range = false };
+    const uv_meta: builtins_mod.ClipMeta = .{ .is_float = true, .bits_per_sample = 32, .color_family = .yuv, .plane_idx = 1, .is_full_range = true, .raw_is_full_range = false };
     const ej_y = try testAdmit(&cache, alloc, rt, k_y, try testJit(alloc, rt, k_y, y_meta));
     defer cache.release(alloc, ej_y);
     const ej_uv = try testAdmit(&cache, alloc, rt, k_uv, try testJit(alloc, rt, k_uv, uv_meta));
@@ -1039,14 +1039,14 @@ test "PlaneCache Phase B limited YUV16 LUT sharing (D3) and partial-variant refc
     const expr = "x plane_min - plane_max plane_min - / 2.2 pow range_max *";
 
     // D3: 16-bit limited Y resolves to [4096, 60160, 65535]; U and V both resolve to [4096, 61440, 65535].
-    const y_meta: builtins_mod.ClipMeta = .{ .is_float = false, .bits_per_sample = 16, .color_family = .yuv, .plane_idx = 0, .is_full_range = false };
-    const u_meta: builtins_mod.ClipMeta = .{ .is_float = false, .bits_per_sample = 16, .color_family = .yuv, .plane_idx = 1, .is_full_range = false };
-    const v_meta: builtins_mod.ClipMeta = .{ .is_float = false, .bits_per_sample = 16, .color_family = .yuv, .plane_idx = 2, .is_full_range = false };
+    const y_meta: builtins_mod.ClipMeta = .{ .is_float = false, .bits_per_sample = 16, .color_family = .yuv, .plane_idx = 0, .is_full_range = false, .raw_is_full_range = false };
+    const u_meta: builtins_mod.ClipMeta = .{ .is_float = false, .bits_per_sample = 16, .color_family = .yuv, .plane_idx = 1, .is_full_range = false, .raw_is_full_range = false };
+    const v_meta: builtins_mod.ClipMeta = .{ .is_float = false, .bits_per_sample = 16, .color_family = .yuv, .plane_idx = 2, .is_full_range = false, .raw_is_full_range = false };
 
     const specs = [_]builtins_mod.BuiltinSpec{
-        .{ .target = .{ .clip = 0 }, .kind = .plane_min },
-        .{ .target = .{ .clip = 0 }, .kind = .plane_max },
-        .{ .target = .{ .clip = 0 }, .kind = .range_max },
+        .{ .scalar = .{ .target = .{ .clip = 0 }, .kind = .plane_min } },
+        .{ .scalar = .{ .target = .{ .clip = 0 }, .kind = .plane_max } },
+        .{ .scalar = .{ .target = .{ .clip = 0 }, .kind = .range_max } },
     };
     var rb_y: [3]builtins_mod.BuiltinVal = undefined;
     var rb_u: [3]builtins_mod.BuiltinVal = undefined;
@@ -1754,8 +1754,8 @@ test "PlaneCache Phase 3 dimension-free SIMD u8 LUT build counts and entry ident
         var full_entries: [3]*Entry = undefined;
         var lim_entries: [3]*Entry = undefined;
         for (0..3) |p| {
-            const m_full: builtins_mod.ClipMeta = .{ .is_float = false, .bits_per_sample = 8, .color_family = .yuv, .plane_idx = @intCast(p), .is_full_range = true };
-            const m_lim: builtins_mod.ClipMeta = .{ .is_float = false, .bits_per_sample = 8, .color_family = .yuv, .plane_idx = @intCast(p), .is_full_range = false };
+            const m_full: builtins_mod.ClipMeta = .{ .is_float = false, .bits_per_sample = 8, .color_family = .yuv, .plane_idx = @intCast(p), .is_full_range = true, .raw_is_full_range = true };
+            const m_lim: builtins_mod.ClipMeta = .{ .is_float = false, .bits_per_sample = 8, .color_family = .yuv, .plane_idx = @intCast(p), .is_full_range = false, .raw_is_full_range = false };
             const rb_full = [_]builtins_mod.BuiltinVal{try builtins_mod.resolveMeta(.plane_max, m_full)};
             const rb_lim = [_]builtins_mod.BuiltinVal{try builtins_mod.resolveMeta(.plane_max, m_lim)};
             full_entries[p] = try admitU8Lut(alloc, &cache, rt, cpu, profile, expr, p_dims[p][0], p_dims[p][1], m_full, &rb_full, &builds);
@@ -1784,8 +1784,8 @@ test "PlaneCache Phase 3 dimension-free SIMD u8 LUT build counts and entry ident
         // Repeating at 64x16 / 32x8 adds 0 builds and hits the exact same 3 entries.
         const p_dims2 = [_][2]usize{ .{ 64, 16 }, .{ 32, 8 }, .{ 32, 8 } };
         for (0..3) |p| {
-            const m_full: builtins_mod.ClipMeta = .{ .is_float = false, .bits_per_sample = 8, .color_family = .yuv, .plane_idx = @intCast(p), .is_full_range = true };
-            const m_lim: builtins_mod.ClipMeta = .{ .is_float = false, .bits_per_sample = 8, .color_family = .yuv, .plane_idx = @intCast(p), .is_full_range = false };
+            const m_full: builtins_mod.ClipMeta = .{ .is_float = false, .bits_per_sample = 8, .color_family = .yuv, .plane_idx = @intCast(p), .is_full_range = true, .raw_is_full_range = true };
+            const m_lim: builtins_mod.ClipMeta = .{ .is_float = false, .bits_per_sample = 8, .color_family = .yuv, .plane_idx = @intCast(p), .is_full_range = false, .raw_is_full_range = false };
             const rb_full = [_]builtins_mod.BuiltinVal{try builtins_mod.resolveMeta(.plane_max, m_full)};
             const rb_lim = [_]builtins_mod.BuiltinVal{try builtins_mod.resolveMeta(.plane_max, m_lim)};
             const ef = try admitU8Lut(alloc, &cache, rt, cpu, profile, expr, p_dims2[p][0], p_dims2[p][1], m_full, &rb_full, &builds);

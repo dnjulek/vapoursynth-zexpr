@@ -82,7 +82,7 @@ fn nodeKnownType(nodes: []const ast.Node, idx: ast.NodeIdx) KnownType {
         .const_i32, .coord_x, .coord_y, .frame_n, .plane_width, .plane_height => .i32,
         .load_clip, .load_rel, .load_abs => .unknown,
         .unary => |u| switch (u.op) {
-            .not, .bitnot => .i32,
+            .not, .bitnot, .to_i32 => .i32,
             .neg, .abs, .sgn => nodeKnownType(nodes, u.a),
             else => .f32,
         },
@@ -179,8 +179,8 @@ fn rewriteAndCsePass(
                     const folded = lower_mod.foldConstUnary(profile, u.op, ca, prog.opt_int);
                     break :blk try intern(allocator, &new_nodes, &cse, constNode(folded));
                 }
-                // Exact identities: abs(abs(x)) -> abs(x), to_f32(to_f32(x)) -> to_f32(x), neg(neg(x)) -> x.
-                if ((u.op == .abs or u.op == .to_f32) and new_nodes.items[a] == .unary and new_nodes.items[a].unary.op == u.op) {
+                // Exact identities: abs(abs(x)) -> abs(x), to_f32(to_f32(x)) -> to_f32(x), to_i32(to_i32(x)) -> to_i32(x), neg(neg(x)) -> x.
+                if ((u.op == .abs or u.op == .to_f32 or u.op == .to_i32) and new_nodes.items[a] == .unary and new_nodes.items[a].unary.op == u.op) {
                     changed = true;
                     break :blk a;
                 }

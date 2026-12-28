@@ -76,6 +76,9 @@ pub const UnaryOp = enum(u8) {
     acos,
     /// Explicit i32 -> f32 conversion used under `opt=1` to preserve float typing across rewrites.
     to_f32,
+    /// Explicit round-half-even f32 -> i32 conversion used under `opt=1` for integer-output `scale_*` results.
+    /// Precondition: input must be finite and within `i32` range (GPU lowers directly to `OpConvertFToS`).
+    to_i32,
 };
 
 pub const BinaryOp = enum(u8) {
