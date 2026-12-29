@@ -284,6 +284,35 @@ def test_gpu_transcendentals_parity(core: vs.Core):
         cp, gp = _eval_pair(core, clips, [ex])
         _assert_close_f32(cp[0], gp[0], max_ulp=ulp, max_abs=1e-5)
 
+    # Exact contracts without a 1e-5 absolute floor:
+    # - log2 exact at powers of two (2^-20..2^20)
+    # - log/log2 accurate near 1.0 (no cancellation drift)
+    # - exp2 exact at integers (-126..127)
+    # - dynamic (inf, 0) pow -> 1.0
+    p2 = np.array([[2.0**k for k in range(-20, 21)]], dtype=np.float32)
+    cp_p2, gp_p2 = _eval_pair(core, [_make_clip(core, p2, vs.GRAYS)], ["x log2"])
+    assert np.array_equal(cp_p2[0], gp_p2[0]), f"log2 power-of-2 mismatch: cpu={cp_p2[0]} gpu={gp_p2[0]}"
+
+    near1 = np.array([[1.0 - 2.0**-24, 1.0 + 2.0**-23, 1.0 - 1e-6, 1.0 + 1e-6, 1.0 - 1e-4, 1.0 + 1e-4]], dtype=np.float32)
+    for ex in ("x log2", "x log"):
+        cp_n1, gp_n1 = _eval_pair(core, [_make_clip(core, near1, vs.GRAYS)], [ex])
+        _assert_close_f32(cp_n1[0], gp_n1[0], max_ulp=6, max_abs=0.0)
+
+    ints = np.arange(-126, 128, dtype=np.float32).reshape(1, -1)
+    cp_e2, gp_e2 = _eval_pair(core, [_make_clip(core, ints, vs.GRAYS)], ["x exp2"])
+    assert np.array_equal(cp_e2[0], gp_e2[0]), f"exp2 integer mismatch"
+
+    inf_a = np.array([[float("inf"), float("inf"), float("nan"), 0.0]], dtype=np.float32)
+    zero_b = np.array([[0.0, 2.0, 0.0, 0.0]], dtype=np.float32)
+    cp_ip, gp_ip = _eval_pair(core, [_make_clip(core, inf_a, vs.GRAYS), _make_clip(core, zero_b, vs.GRAYS)], ["x y pow"])
+    _assert_close_f32(cp_ip[0], gp_ip[0], max_ulp=4, max_abs=0.0)
+
+    # f16 subnormal input -> f32 output preserves denormals on scalar/spatial OpFConvert loads
+    f16_sub = np.array([[2.0**-24, -2.0**-24, 2.0**-15, -2.0**-15, 0.0, -0.0, 1.0, -1.0]], dtype=np.float16)
+    for ex in ("x", "x[0,0]"):
+        cp_h, gp_h = _eval_pair(core, [_make_clip(core, f16_sub, vs.GRAYH)], [ex], format=vs.GRAYS)
+        assert np.array_equal(cp_h[0].view(np.uint32), gp_h[0].view(np.uint32)), f"f16->f32 subnormal mismatch ({ex})"
+
 
 def test_gpu_spatial_dynamic_hoisting_and_workloads(core: vs.Core):
     c16 = _make_noise_clip(core, vs.YUV420P16, 96, 64, length=3, seed=50)

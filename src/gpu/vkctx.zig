@@ -16,6 +16,7 @@ const allocator = std.heap.c_allocator;
 
 pub const DeviceCaps = struct {
     signed_zero_inf_nan_preserve_f32: bool = false,
+    shader_float_16: bool = false,
     hw_f16_rte: bool = false,
     denorm_preserve_f16: bool = false,
 };
@@ -129,6 +130,7 @@ pub const VkCtx = struct {
 
         const caps: DeviceCaps = .{
             .signed_zero_inf_nan_preserve_f32 = p12.shader_signed_zero_inf_nan_preserve_float_32 == .true,
+            .shader_float_16 = f12.shader_float_16 == .true,
             .hw_f16_rte = f12.shader_float_16 == .true and
                 p12.shader_rounding_mode_rte_float_16 == .true and
                 p12.rounding_mode_independence != .none,

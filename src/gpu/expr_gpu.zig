@@ -434,6 +434,7 @@ pub fn createGpu(
 
     const emit_opts: spirv_emit.EmitOptions = .{
         .signed_zero_inf_nan_preserve_f32 = ctx.caps.signed_zero_inf_nan_preserve_f32,
+        .shader_float_16 = ctx.caps.shader_float_16,
         .hw_f16_rte = ctx.caps.hw_f16_rte,
         .denorm_preserve_f16 = ctx.caps.denorm_preserve_f16,
     };
@@ -529,8 +530,8 @@ pub fn createGpu(
 
         if (spirv_emit.detectSmemTile(&plan.key, emit_opts.wg_x, emit_opts.wg_y, pw, ph)) |sm| {
             plan.key.smem_clip = sm.clip;
-        } else if (spirv_emit.canUseVec4(&plan)) {
-            plan.key.vec_width = 4;
+        } else {
+            plan.key.vec_width = spirv_emit.chooseVecWidth(&plan);
         }
 
         const entry = ctx.pipeline_cache.acquire(ctx, &plan.key, emit_opts) catch |err| {

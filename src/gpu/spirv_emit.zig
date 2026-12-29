@@ -23,6 +23,7 @@ pub const EmitOptions = struct {
     wg_x: u32 = 32,
     wg_y: u32 = 8,
     signed_zero_inf_nan_preserve_f32: bool = true,
+    shader_float_16: bool = false,
     hw_f16_rte: bool = false,
     denorm_preserve_f16: bool = false,
 };
@@ -138,29 +139,42 @@ pub fn detectSmemTile(key: *const gpu_ir.ShaderKey, wg_x: u32, wg_y: u32, plane_
     return best;
 }
 
-/// True when `plan` is eligible for coalesced 4 px/thread vectorization on 8/16-bit formats.
-pub fn canUseVec4(plan: *const gpu_ir.GpuPlan) bool {
-    if (plan.uses_rel_access or plan.uses_abs_access) return false;
-    if (plan.peak_live_values > 48 or plan.key.nodes.len > 160) return false;
-    const dst = plan.key.dst_fmt;
-    if (dst.bytesPerSample() > 2) return false;
-    // Skip vec4 on heavy transcendental ALU-bound chains so unrolling does not bloat compile time.
-    var trans: usize = 0;
+/// Choose coalesced vectorization width (`1`, `2`, or `4` px/thread) for pointwise kernels.
+pub fn chooseVecWidth(plan: *const gpu_ir.GpuPlan) u8 {
+    if (plan.uses_rel_access or plan.uses_abs_access) return 1;
+    if (plan.peak_live_values > 48 or plan.key.nodes.len > 180) return 1;
+
+    var trans_weight: usize = 0;
     for (plan.key.nodes) |node| {
         switch (node) {
             .unary => |u| switch (u.op) {
-                .exp, .exp2, .log, .log2, .sin, .cos, .tan, .atan, .asin, .acos => trans += 1,
+                .exp, .exp2, .log, .log2, .sin, .cos, .tan, .atan, .asin, .acos => trans_weight += 2,
                 else => {},
             },
             .binary => |b| switch (b.op) {
-                .pow, .atan2 => trans += 1,
+                .pow => trans_weight += 1,
+                .atan2 => trans_weight += 2,
                 else => {},
             },
             else => {},
         }
-        if (trans > 4) return false;
     }
-    return true;
+
+    const dst = plan.key.dst_fmt;
+    if (dst.bytesPerSample() <= 2) {
+        if (dst.is_float) {
+            if (plan.key.nodes.len <= 160 and trans_weight == 0) return 4;
+            if (plan.key.nodes.len <= 180 and trans_weight <= 12) return 2;
+            return 1;
+        }
+        const max_v4: usize = if (trans_weight == 0) 160 else 96;
+        if (plan.key.nodes.len <= max_v4 and trans_weight <= 8) return 4;
+        if (trans_weight <= 12) return 2;
+        return 1;
+    }
+    // 4-byte outputs (f32 / i32): vec2 gives coalesced 64-bit LDG.64/STG.64 with low register pressure.
+    if (plan.key.nodes.len <= 96 and plan.peak_live_values <= 36 and trans_weight <= 8) return 2;
+    return 1;
 }
 
 /// Describes how clip pointers/strides and uniform words are laid out in push constants or an
@@ -293,6 +307,8 @@ const Glsl = struct {
     const f_abs: u32 = 4;
     const floor: u32 = 8;
     const ceil: u32 = 9;
+    const exp2: u32 = 29;
+    const log2: u32 = 30;
     const sqrt: u32 = 31;
     const s_min: u32 = 39;
     const s_max: u32 = 42;
@@ -347,7 +363,7 @@ const MemAccess = struct {
     const aligned: u32 = 0x2;
 };
 
-const BufKind = enum { u8_buf, u16_buf, i32_buf, f32_buf, u32_buf, v2u32_buf, v4i32_buf, v4f32_buf };
+const BufKind = enum { u8_buf, u16_buf, i32_buf, f32_buf, u32_buf, v2u32_buf, v2i32_buf, v2f32_buf, v4i32_buf, v4f32_buf };
 
 fn bufKindForFmt(fmt: ast.SampleFormat) BufKind {
     if (fmt.is_float) {
@@ -358,7 +374,15 @@ fn bufKindForFmt(fmt: ast.SampleFormat) BufKind {
     return .i32_buf;
 }
 
-fn wideBufKindForFmt(fmt: ast.SampleFormat) BufKind {
+fn wideBufKindForFmt(fmt: ast.SampleFormat, vec_width: u8) BufKind {
+    if (vec_width == 2) {
+        if (fmt.is_float) {
+            return if (fmt.bits_per_sample == 16) .u32_buf else .v2f32_buf;
+        }
+        if (fmt.bits_per_sample <= 8) return .u16_buf;
+        if (fmt.bits_per_sample <= 16) return .u32_buf;
+        return .v2i32_buf;
+    }
     if (fmt.is_float) {
         return if (fmt.bits_per_sample == 16) .v2u32_buf else .v4f32_buf;
     }
@@ -372,7 +396,7 @@ fn bufAlign(kind: BufKind) u32 {
         .u8_buf => 1,
         .u16_buf => 2,
         .i32_buf, .f32_buf, .u32_buf => 4,
-        .v2u32_buf => 8,
+        .v2u32_buf, .v2i32_buf, .v2f32_buf => 8,
         .v4i32_buf, .v4f32_buf => 16,
     };
 }
@@ -401,6 +425,7 @@ const SmemCtx = struct {
 const Builder = struct {
     alloc: std.mem.Allocator,
     next_id: u32 = 1,
+    hw_f16_load: bool = false,
     hw_f16_rte: bool = false,
 
     caps: std.ArrayList(u32) = .empty,
@@ -422,7 +447,9 @@ const Builder = struct {
     t_i32: u32 = 0,
     t_f16: u32 = 0,
     t_f32: u32 = 0,
+    t_v2f16: u32 = 0,
     t_v2u32: u32 = 0,
+    t_v2i32: u32 = 0,
     t_v2f32: u32 = 0,
     t_v3u32: u32 = 0,
     t_v4i32: u32 = 0,
@@ -431,7 +458,7 @@ const Builder = struct {
     t_ptr_in_u32: u32 = 0,
     t_fn_void: u32 = 0,
 
-    bufs: [8]BufTypes = @splat(.{}),
+    bufs: [10]BufTypes = @splat(.{}),
 
     fn deinit(self: *Builder) void {
         self.caps.deinit(self.alloc);
@@ -556,6 +583,14 @@ const Builder = struct {
                 }
                 break :blk self.t_v2u32;
             },
+            .v2i32_buf => blk: {
+                if (self.t_v2i32 == 0) {
+                    self.t_v2i32 = self.fresh();
+                    try emit(&self.types_consts, self.alloc, Op.type_vector, &.{ self.t_v2i32, self.t_i32, 2 });
+                }
+                break :blk self.t_v2i32;
+            },
+            .v2f32_buf => self.t_v2f32,
             .v4i32_buf => blk: {
                 if (self.t_v4i32 == 0) {
                     self.t_v4i32 = self.fresh();
@@ -707,7 +742,7 @@ const Builder = struct {
         return self.op3(Op.select, self.t_f32, do_nr, refined, s);
     }
 
-    // ---- Exact `src/expr/interp.zig` transcendental polynomials ----
+    // ---- Exact `src/expr/interp.zig` transcendental polynomials + hardware SFU pow ----
 
     fn emitExp(self: *Builder, x: u32) !u32 {
         const t = try self.minX86(x, try self.constF32(interp.exp_hi_clamp));
@@ -781,6 +816,18 @@ const Builder = struct {
         const ln_m = try self.fMul(r.p, r.u);
         const lo = try self.fma(r.e, try self.constF32(interp.ln2_lo_f32), ln_m);
         return self.fma(r.e, try self.constF32(interp.ln2_hi_f32), lo);
+    }
+
+    /// Hardware SFU `pow(a, b) = exp2(clamp(log2(clamp(a, FLT_MIN, FLT_MAX)) * b))`.
+    /// Standalone `exp2`/`log2`/`log` keep exact polynomials to guarantee exactness at integers /
+    /// powers of two and tight relative accuracy near 1.0 across all Vulkan 1.4 drivers.
+    fn emitPow(self: *Builder, a: u32, b: u32) !u32 {
+        const a_lo = try self.maxX86(a, try self.constF32(interp.flt_min_f32));
+        const a_c = try self.minX86(a_lo, try self.constF32(std.math.floatMax(f32)));
+        const prod = try self.fMul(try self.glsl1(Glsl.log2, self.t_f32, a_c), b);
+        const p_hi = try self.minX86(prod, try self.constF32(interp.exp2_hi_clamp));
+        const p_c = try self.maxX86(p_hi, try self.constF32(interp.exp2_lo_clamp));
+        return self.glsl1(Glsl.exp2, self.t_f32, p_c);
     }
 
     fn emitSinPoly(self: *Builder, r: u32, r2: u32) !u32 {
@@ -1009,6 +1056,10 @@ const Builder = struct {
 
     fn emitRelCoord(self: *Builder, base: u32, delta: i32, dim: u32, mode: ast.BoundaryMode) !u32 {
         if (delta == 0) return base;
+        if (mode == .clamp and delta >= -1_000_000_000 and delta <= 1_000_000_000) {
+            const raw = try self.op2(Op.i_add, self.t_i32, base, try self.constI32(delta));
+            return self.emitClampCoord(raw, dim);
+        }
         const neg_dim = try self.op1(Op.s_negate, self.t_i32, dim);
         const eff_d = try self.glsl3(Glsl.s_clamp, self.t_i32, try self.constI32(delta), neg_dim, dim);
         const raw = try self.op2(Op.i_add, self.t_i32, base, eff_d);
@@ -1046,19 +1097,20 @@ const Builder = struct {
         };
     }
 
-    fn emitSampleLoad(self: *Builder, ptr_blk: u32, stride_u32: u32, x_i32: u32, y_i32: u32, fmt: ast.SampleFormat, out_ty: analysis_mod.ValueType) !u32 {
+    fn emitSampleLoadAtIdx(self: *Builder, ptr_blk: u32, idx_u32: u32, fmt: ast.SampleFormat, out_ty: analysis_mod.ValueType) !u32 {
         const kind = bufKindForFmt(fmt);
         const bt = try self.initBufTypes(kind);
-        const xu = try self.op1(Op.bitcast, self.t_u32, x_i32);
-        const yu = try self.op1(Op.bitcast, self.t_u32, y_i32);
-        const idx = try self.op2(Op.i_add, self.t_u32, try self.op2(Op.i_mul, self.t_u32, yu, stride_u32), xu);
         const ep = self.fresh();
-        try emit(&self.body, self.alloc, Op.access_chain, &.{ bt.ptr_elem_ty, ep, ptr_blk, try self.constI32(0), idx });
+        try emit(&self.body, self.alloc, Op.access_chain, &.{ bt.ptr_elem_ty, ep, ptr_blk, try self.constI32(0), idx_u32 });
         const raw = self.fresh();
         try emit(&self.body, self.alloc, Op.load, &.{ bt.elem_ty, raw, ep, MemAccess.aligned, bufAlign(kind) });
 
         if (fmt.is_float) {
             if (fmt.bits_per_sample == 16) {
+                if (self.hw_f16_load) {
+                    const h = try self.op1(Op.bitcast, self.t_f16, raw);
+                    return self.op1(Op.f_convert, self.t_f32, h);
+                }
                 const u32_bits = try self.op1(Op.u_convert, self.t_u32, raw);
                 const pair = try self.glsl1(Glsl.unpack_half_2x16, self.t_v2f32, u32_bits);
                 const f = self.fresh();
@@ -1080,27 +1132,90 @@ const Builder = struct {
         };
     }
 
-    /// Wide 4-pixel coalesced load (`LDG.32` u8x4, `LDG.64` u16x4/f16x4, `LDG.128` i32x4/f32x4).
-    fn emitSampleLoadVec4(
+    fn emitSampleLoad(self: *Builder, ptr_blk: u32, stride_u32: u32, x_i32: u32, y_i32: u32, fmt: ast.SampleFormat, out_ty: analysis_mod.ValueType) !u32 {
+        const xu = try self.op1(Op.bitcast, self.t_u32, x_i32);
+        const yu = try self.op1(Op.bitcast, self.t_u32, y_i32);
+        const idx = try self.op2(Op.i_add, self.t_u32, try self.op2(Op.i_mul, self.t_u32, yu, stride_u32), xu);
+        return self.emitSampleLoadAtIdx(ptr_blk, idx, fmt, out_ty);
+    }
+
+    /// Wide 2- or 4-pixel coalesced load (`LDG.16..128`).
+    fn emitSampleLoadVecN(
         self: *Builder,
         scalar_ptr_blk: u32,
         stride_elems_u32: u32,
-        gx_v4_u32: u32,
+        gx_vn_u32: u32,
         gy_u32: u32,
         fmt: ast.SampleFormat,
         out_ty: analysis_mod.ValueType,
+        vec_width: u8,
     ) ![4]u32 {
-        const wkind = wideBufKindForFmt(fmt);
+        const wkind = wideBufKindForFmt(fmt, vec_width);
         const wbt = try self.initBufTypes(wkind);
         const wptr = try self.op1(Op.bitcast, wbt.ptr_blk_ty, scalar_ptr_blk);
-        const stride_v4 = try self.op2(Op.shift_right_logical, self.t_u32, stride_elems_u32, try self.constU32(2));
-        const idx = try self.op2(Op.i_add, self.t_u32, try self.op2(Op.i_mul, self.t_u32, gy_u32, stride_v4), gx_v4_u32);
+        const shift: u32 = if (vec_width == 4) 2 else 1;
+        const stride_vn = try self.op2(Op.shift_right_logical, self.t_u32, stride_elems_u32, try self.constU32(shift));
+        const idx = try self.op2(Op.i_add, self.t_u32, try self.op2(Op.i_mul, self.t_u32, gy_u32, stride_vn), gx_vn_u32);
         const ep = self.fresh();
         try emit(&self.body, self.alloc, Op.access_chain, &.{ wbt.ptr_elem_ty, ep, wptr, try self.constI32(0), idx });
         const raw = self.fresh();
         try emit(&self.body, self.alloc, Op.load, &.{ wbt.elem_ty, raw, ep, MemAccess.aligned, bufAlign(wkind) });
 
-        var lanes: [4]u32 = undefined;
+        var lanes: [4]u32 = .{ 0, 0, 0, 0 };
+        if (vec_width == 2) {
+            if (fmt.is_float) {
+                if (fmt.bits_per_sample == 16) {
+                    const p0 = try self.glsl1(Glsl.unpack_half_2x16, self.t_v2f32, raw);
+                    for (0..2) |k| {
+                        lanes[k] = self.fresh();
+                        try emit(&self.body, self.alloc, Op.composite_extract, &.{ self.t_f32, lanes[k], p0, @intCast(k) });
+                    }
+                    return lanes;
+                }
+                for (0..2) |k| {
+                    lanes[k] = self.fresh();
+                    try emit(&self.body, self.alloc, Op.composite_extract, &.{ self.t_f32, lanes[k], raw, @intCast(k) });
+                }
+                return lanes;
+            }
+            if (fmt.bits_per_sample <= 8) {
+                const u32_raw = try self.op1(Op.u_convert, self.t_u32, raw);
+                const raw_u = [2]u32{
+                    try self.op2(Op.bitwise_and, self.t_u32, u32_raw, try self.constU32(0xFF)),
+                    try self.op2(Op.shift_right_logical, self.t_u32, u32_raw, try self.constU32(8)),
+                };
+                for (0..2) |k| {
+                    lanes[k] = switch (out_ty) {
+                        .i32 => try self.op1(Op.bitcast, self.t_i32, raw_u[k]),
+                        .f32 => try self.op1(Op.convert_u_to_f, self.t_f32, raw_u[k]),
+                    };
+                }
+                return lanes;
+            }
+            if (fmt.bits_per_sample <= 16) {
+                const raw_u = [2]u32{
+                    try self.op2(Op.bitwise_and, self.t_u32, raw, try self.constU32(0xFFFF)),
+                    try self.op2(Op.shift_right_logical, self.t_u32, raw, try self.constU32(16)),
+                };
+                for (0..2) |k| {
+                    lanes[k] = switch (out_ty) {
+                        .i32 => try self.op1(Op.bitcast, self.t_i32, raw_u[k]),
+                        .f32 => try self.op1(Op.convert_u_to_f, self.t_f32, raw_u[k]),
+                    };
+                }
+                return lanes;
+            }
+            for (0..2) |k| {
+                const iv = self.fresh();
+                try emit(&self.body, self.alloc, Op.composite_extract, &.{ self.t_i32, iv, raw, @intCast(k) });
+                lanes[k] = switch (out_ty) {
+                    .i32 => iv,
+                    .f32 => try self.op1(Op.convert_s_to_f, self.t_f32, iv),
+                };
+            }
+            return lanes;
+        }
+
         if (fmt.is_float) {
             if (fmt.bits_per_sample == 16) {
                 const w0 = self.fresh();
@@ -1219,27 +1334,105 @@ const Builder = struct {
         try emit(&self.body, self.alloc, Op.store, &.{ ep, store_val, MemAccess.aligned, bufAlign(kind) });
     }
 
-    fn emitSampleStoreVec4(
+    fn emitEncodeI32Dst(self: *Builder, val_id: u32, val_ty: analysis_mod.ValueType, dst_fmt: ast.SampleFormat, opt_int: bool) !u32 {
+        if (val_ty == .i32) {
+            return if (opt_int) val_id else self.glsl2(Glsl.s_max, self.t_i32, val_id, try self.constI32(0));
+        }
+        const peak_f = try self.constF32(dst_fmt.peakF32());
+        const t = try self.minX86(val_id, peak_f);
+        const c = try self.maxX86(t, try self.constF32(0.0));
+        const iv = try self.cvtRoundF32ToI32(c);
+        return self.glsl2(Glsl.s_max, self.t_i32, iv, try self.constI32(0));
+    }
+
+    fn ensureV2F16(self: *Builder) !u32 {
+        if (self.t_v2f16 == 0) {
+            self.t_v2f16 = self.fresh();
+            try emit(&self.types_consts, self.alloc, Op.type_vector, &.{ self.t_v2f16, self.t_f16, 2 });
+        }
+        return self.t_v2f16;
+    }
+
+    fn emitSampleStoreVecN(
         self: *Builder,
         scalar_dst_ptr: u32,
         dst_stride_elems_u32: u32,
-        gx_v4_u32: u32,
+        gx_vn_u32: u32,
         gy_u32: u32,
         lane_vals: [4]u32,
         val_ty: analysis_mod.ValueType,
         dst_fmt: ast.SampleFormat,
+        opt_int: bool,
+        vec_width: u8,
     ) !void {
-        const wkind = wideBufKindForFmt(dst_fmt);
+        const wkind = wideBufKindForFmt(dst_fmt, vec_width);
         const wbt = try self.initBufTypes(wkind);
         const wptr = try self.op1(Op.bitcast, wbt.ptr_blk_ty, scalar_dst_ptr);
-        const stride_v4 = try self.op2(Op.shift_right_logical, self.t_u32, dst_stride_elems_u32, try self.constU32(2));
-        const idx = try self.op2(Op.i_add, self.t_u32, try self.op2(Op.i_mul, self.t_u32, gy_u32, stride_v4), gx_v4_u32);
+        const shift: u32 = if (vec_width == 4) 2 else 1;
+        const stride_vn = try self.op2(Op.shift_right_logical, self.t_u32, dst_stride_elems_u32, try self.constU32(shift));
+        const idx = try self.op2(Op.i_add, self.t_u32, try self.op2(Op.i_mul, self.t_u32, gy_u32, stride_vn), gx_vn_u32);
         const ep = self.fresh();
         try emit(&self.body, self.alloc, Op.access_chain, &.{ wbt.ptr_elem_ty, ep, wptr, try self.constI32(0), idx });
 
-        var enc: [4]u32 = undefined;
-        for (0..4) |k| {
+        if (dst_fmt.is_float and dst_fmt.bits_per_sample == 32) {
+            var fv: [4]u32 = .{ 0, 0, 0, 0 };
+            for (0..vec_width) |k| {
+                fv[k] = if (val_ty == .i32) try self.op1(Op.convert_s_to_f, self.t_f32, lane_vals[k]) else lane_vals[k];
+            }
+            const vec = self.fresh();
+            if (vec_width == 2) {
+                try emit(&self.body, self.alloc, Op.composite_construct, &.{ self.t_v2f32, vec, fv[0], fv[1] });
+                try emit(&self.body, self.alloc, Op.store, &.{ ep, vec, MemAccess.aligned, 8 });
+            } else {
+                try emit(&self.body, self.alloc, Op.composite_construct, &.{ self.t_v4f32, vec, fv[0], fv[1], fv[2], fv[3] });
+                try emit(&self.body, self.alloc, Op.store, &.{ ep, vec, MemAccess.aligned, 16 });
+            }
+            return;
+        }
+
+        if (!dst_fmt.is_float and dst_fmt.bits_per_sample == 32) {
+            var iv: [4]u32 = .{ 0, 0, 0, 0 };
+            for (0..vec_width) |k| {
+                iv[k] = try self.emitEncodeI32Dst(lane_vals[k], val_ty, dst_fmt, opt_int);
+            }
+            const vec = self.fresh();
+            if (vec_width == 2) {
+                try emit(&self.body, self.alloc, Op.composite_construct, &.{ self.t_v2i32, vec, iv[0], iv[1] });
+                try emit(&self.body, self.alloc, Op.store, &.{ ep, vec, MemAccess.aligned, 8 });
+            } else {
+                try emit(&self.body, self.alloc, Op.composite_construct, &.{ self.t_v4i32, vec, iv[0], iv[1], iv[2], iv[3] });
+                try emit(&self.body, self.alloc, Op.store, &.{ ep, vec, MemAccess.aligned, 16 });
+            }
+            return;
+        }
+
+        // Fast hardware vector f32 -> f16 RTE pack for vec2 via OpFConvert %v2half + OpBitcast %u32.
+        if (vec_width == 2 and dst_fmt.is_float and dst_fmt.bits_per_sample == 16 and self.hw_f16_rte) {
+            const f0 = if (val_ty == .i32) try self.op1(Op.convert_s_to_f, self.t_f32, lane_vals[0]) else lane_vals[0];
+            const f1 = if (val_ty == .i32) try self.op1(Op.convert_s_to_f, self.t_f32, lane_vals[1]) else lane_vals[1];
+            const vf = self.fresh();
+            try emit(&self.body, self.alloc, Op.composite_construct, &.{ self.t_v2f32, vf, f0, f1 });
+            const vh = try self.op1(Op.f_convert, try self.ensureV2F16(), vf);
+            const packed2 = try self.op1(Op.bitcast, self.t_u32, vh);
+            try emit(&self.body, self.alloc, Op.store, &.{ ep, packed2, MemAccess.aligned, 4 });
+            return;
+        }
+
+        var enc: [4]u32 = .{ 0, 0, 0, 0 };
+        for (0..vec_width) |k| {
             enc[k] = try self.emitEncodeSmallDstU32(lane_vals[k], val_ty, dst_fmt);
+        }
+
+        if (vec_width == 2) {
+            if (dst_fmt.bytesPerSample() == 1) {
+                const p01 = try self.op2(Op.bitwise_or, self.t_u32, enc[0], try self.op2(Op.shift_left_logical, self.t_u32, enc[1], try self.constU32(8)));
+                const p16 = try self.op1(Op.u_convert, self.t_u16, p01);
+                try emit(&self.body, self.alloc, Op.store, &.{ ep, p16, MemAccess.aligned, 2 });
+            } else {
+                const p01 = try self.op2(Op.bitwise_or, self.t_u32, enc[0], try self.op2(Op.shift_left_logical, self.t_u32, enc[1], try self.constU32(16)));
+                try emit(&self.body, self.alloc, Op.store, &.{ ep, p01, MemAccess.aligned, 4 });
+            }
+            return;
         }
 
         if (dst_fmt.bytesPerSample() == 1) {
@@ -1284,6 +1477,16 @@ const Builder = struct {
             }
         }.run;
 
+        // Small per-evaluation caches to deduplicate relative coords & row-stride multiplies on 3x3+ stencils.
+        const RelCoordEntry = struct { delta: i32, mode: ast.BoundaryMode, id: u32 };
+        const RowOffEntry = struct { clip: u16, sy_id: u32, off_u32: u32 };
+        var rel_x_cache: [16]RelCoordEntry = undefined;
+        var rel_x_len: usize = 0;
+        var rel_y_cache: [16]RelCoordEntry = undefined;
+        var rel_y_len: usize = 0;
+        var row_off_cache: [16]RowOffEntry = undefined;
+        var row_off_len: usize = 0;
+
         for (key.nodes, key.value_types, 0..) |node, out_ty, idx| {
             vals[idx] = switch (node) {
                 .load_uniform => |u| uniform_ids[u.slot],
@@ -1312,7 +1515,21 @@ const Builder = struct {
                             break :blk try self.op1(Op.load, if (sm.spec.is_i32) self.t_i32 else self.t_f32, sp);
                         }
                     }
-                    break :blk try self.emitSampleLoad(clip_ptrs[ci], clip_strides[ci], gx_i32, gy_i32, key.src_fmts[ci], out_ty);
+                    const row_off: u32 = row_blk: {
+                        for (row_off_cache[0..row_off_len]) |e| {
+                            if (e.clip == ci and e.sy_id == gy_i32) break :row_blk e.off_u32;
+                        }
+                        const yu = try self.op1(Op.bitcast, self.t_u32, gy_i32);
+                        const off = try self.op2(Op.i_mul, self.t_u32, yu, clip_strides[ci]);
+                        if (row_off_len < row_off_cache.len) {
+                            row_off_cache[row_off_len] = .{ .clip = ci, .sy_id = gy_i32, .off_u32 = off };
+                            row_off_len += 1;
+                        }
+                        break :row_blk off;
+                    };
+                    const xu = try self.op1(Op.bitcast, self.t_u32, gx_i32);
+                    const sidx = try self.op2(Op.i_add, self.t_u32, row_off, xu);
+                    break :blk try self.emitSampleLoadAtIdx(clip_ptrs[ci], sidx, key.src_fmts[ci], out_ty);
                 },
                 .load_rel => |r| blk: {
                     if (smem) |sm| {
@@ -1325,9 +1542,43 @@ const Builder = struct {
                             break :blk try self.op1(Op.load, if (sm.spec.is_i32) self.t_i32 else self.t_f32, sp);
                         }
                     }
-                    const sx = try self.emitRelCoord(gx_i32, r.dx, width_i32, r.mode);
-                    const sy = try self.emitRelCoord(gy_i32, r.dy, height_i32, r.mode);
-                    break :blk try self.emitSampleLoad(clip_ptrs[r.clip], clip_strides[r.clip], sx, sy, key.src_fmts[r.clip], out_ty);
+                    const sx: u32 = if (r.dx == 0) gx_i32 else x_blk: {
+                        for (rel_x_cache[0..rel_x_len]) |e| {
+                            if (e.delta == r.dx and e.mode == r.mode) break :x_blk e.id;
+                        }
+                        const id = try self.emitRelCoord(gx_i32, r.dx, width_i32, r.mode);
+                        if (rel_x_len < rel_x_cache.len) {
+                            rel_x_cache[rel_x_len] = .{ .delta = r.dx, .mode = r.mode, .id = id };
+                            rel_x_len += 1;
+                        }
+                        break :x_blk id;
+                    };
+                    const sy: u32 = if (r.dy == 0) gy_i32 else y_blk: {
+                        for (rel_y_cache[0..rel_y_len]) |e| {
+                            if (e.delta == r.dy and e.mode == r.mode) break :y_blk e.id;
+                        }
+                        const id = try self.emitRelCoord(gy_i32, r.dy, height_i32, r.mode);
+                        if (rel_y_len < rel_y_cache.len) {
+                            rel_y_cache[rel_y_len] = .{ .delta = r.dy, .mode = r.mode, .id = id };
+                            rel_y_len += 1;
+                        }
+                        break :y_blk id;
+                    };
+                    const row_off: u32 = row_blk: {
+                        for (row_off_cache[0..row_off_len]) |e| {
+                            if (e.clip == r.clip and e.sy_id == sy) break :row_blk e.off_u32;
+                        }
+                        const yu = try self.op1(Op.bitcast, self.t_u32, sy);
+                        const off = try self.op2(Op.i_mul, self.t_u32, yu, clip_strides[r.clip]);
+                        if (row_off_len < row_off_cache.len) {
+                            row_off_cache[row_off_len] = .{ .clip = r.clip, .sy_id = sy, .off_u32 = off };
+                            row_off_len += 1;
+                        }
+                        break :row_blk off;
+                    };
+                    const xu = try self.op1(Op.bitcast, self.t_u32, sx);
+                    const sidx = try self.op2(Op.i_add, self.t_u32, row_off, xu);
+                    break :blk try self.emitSampleLoadAtIdx(clip_ptrs[r.clip], sidx, key.src_fmts[r.clip], out_ty);
                 },
                 .load_abs => |la| blk: {
                     const sx = try self.emitAbsCoord(vals[la.x], key.value_types[la.x], width_i32, la.mode);
@@ -1476,7 +1727,7 @@ const Builder = struct {
                         },
                         .min => try self.minX86(fa, fb),
                         .max => try self.maxX86(fa, fb),
-                        .pow => try self.emitExp2(try self.fMul(try self.emitLog2(fa), fb)),
+                        .pow => try self.emitPow(fa, fb),
                         .atan2 => try self.emitAtan2(fa, fb),
                         .copysign => b2: {
                             const ab = try self.op1(Op.bitcast, self.t_u32, fa);
@@ -1539,15 +1790,24 @@ pub fn emitSpirv(
     opts: EmitOptions,
 ) std.mem.Allocator.Error![]u32 {
     const use_hw_f16_rte = opts.hw_f16_rte and key.dst_fmt.is_float and key.dst_fmt.bits_per_sample == 16;
-    const use_denorm_preserve_f16 = use_hw_f16_rte and opts.denorm_preserve_f16;
+    var any_f16_src = false;
+    for (key.src_fmts) |sf| {
+        if (sf.is_float and sf.bits_per_sample == 16) {
+            any_f16_src = true;
+            break;
+        }
+    }
+    const use_hw_f16_load = (opts.shader_float_16 or opts.hw_f16_rte) and any_f16_src;
+    const use_denorm_preserve_f16 = (use_hw_f16_rte or use_hw_f16_load) and opts.denorm_preserve_f16;
     const smem_spec: ?SmemTileSpec = if (key.smem_clip) |ci|
         buildSmemTileSpec(key, ci, opts.wg_x, opts.wg_y, 65535, 65535)
     else
         null;
-    const use_vec4 = key.vec_width == 4 and smem_spec == null and key.dst_fmt.bytesPerSample() <= 2;
+    const vec_w: u8 = if (smem_spec == null and (key.vec_width == 2 or key.vec_width == 4)) key.vec_width else 1;
 
     var b: Builder = .{
         .alloc = allocator,
+        .hw_f16_load = use_hw_f16_load,
         .hw_f16_rte = use_hw_f16_rte,
     };
     defer b.deinit();
@@ -1558,8 +1818,10 @@ pub fn emitSpirv(
     if (opts.signed_zero_inf_nan_preserve_f32) {
         try b.addCap(Cap.signed_zero_inf_nan_preserve);
     }
-    if (use_hw_f16_rte) {
+    if (use_hw_f16_rte or use_hw_f16_load) {
         try b.addCap(Cap.float16);
+    }
+    if (use_hw_f16_rte) {
         try b.addCap(Cap.rounding_mode_rte);
     }
     if (use_denorm_preserve_f16) {
@@ -1578,7 +1840,7 @@ pub fn emitSpirv(
     try Builder.emit(&b.types_consts, allocator, Op.type_int, &.{ b.t_u32, 32, 0 });
     b.t_i32 = b.fresh();
     try Builder.emit(&b.types_consts, allocator, Op.type_int, &.{ b.t_i32, 32, 1 });
-    if (use_hw_f16_rte) {
+    if (use_hw_f16_rte or use_hw_f16_load) {
         b.t_f16 = b.fresh();
         try Builder.emit(&b.types_consts, allocator, Op.type_float, &.{ b.t_f16, 16 });
     }
@@ -1593,15 +1855,15 @@ pub fn emitSpirv(
     b.t_fn_void = b.fresh();
     try Builder.emit(&b.types_consts, allocator, Op.type_function, &.{ b.t_fn_void, b.t_void });
 
-    // Pre-declare BDA buffer types (scalar + wide when vec4).
+    // Pre-declare BDA buffer types (scalar + wide when vec2/vec4).
     const dst_bt = try b.initBufTypes(bufKindForFmt(key.dst_fmt));
-    if (use_vec4) _ = try b.initBufTypes(wideBufKindForFmt(key.dst_fmt));
+    if (vec_w > 1) _ = try b.initBufTypes(wideBufKindForFmt(key.dst_fmt, vec_w));
 
     const src_bts = try allocator.alloc(BufTypes, key.src_fmts.len);
     defer allocator.free(src_bts);
     for (key.src_fmts, 0..) |sf, ci| {
         src_bts[ci] = try b.initBufTypes(bufKindForFmt(sf));
-        if (use_vec4) _ = try b.initBufTypes(wideBufKindForFmt(sf));
+        if (vec_w > 1) _ = try b.initBufTypes(wideBufKindForFmt(sf, vec_w));
     }
 
     const abi = AbiLayout.compute(key.src_fmts.len, key.num_uniforms);
@@ -1971,8 +2233,9 @@ pub fn emitSpirv(
 
     const gy_i32 = try b.op1(Op.bitcast, b.t_i32, gy_u32);
 
-    if (use_vec4) {
-        const x0_u32 = try b.op2(Op.shift_left_logical, b.t_u32, gx_u32, try b.constU32(2));
+    if (vec_w > 1) {
+        const shift: u32 = if (vec_w == 4) 2 else 1;
+        const x0_u32 = try b.op2(Op.shift_left_logical, b.t_u32, gx_u32, try b.constU32(shift));
         const in_x = try b.op2(Op.u_less_than, b.t_bool, x0_u32, width_u32);
         const in_y = try b.op2(Op.u_less_than, b.t_bool, gy_u32, height_u32);
         const in_bounds = try b.op2(Op.logical_and, b.t_bool, in_x, in_y);
@@ -1983,15 +2246,15 @@ pub fn emitSpirv(
         try Builder.emit(&b.body, allocator, Op.branch_conditional, &.{ in_bounds, work_lbl, merge_lbl });
         try Builder.emit(&b.body, allocator, Op.label, &.{work_lbl});
 
-        const x3_u32 = try b.op2(Op.i_add, b.t_u32, x0_u32, try b.constU32(3));
-        const full4 = try b.op2(Op.u_less_than, b.t_bool, x3_u32, width_u32);
+        const xlast_u32 = try b.op2(Op.i_add, b.t_u32, x0_u32, try b.constU32(vec_w - 1));
+        const full_vec = try b.op2(Op.u_less_than, b.t_bool, xlast_u32, width_u32);
         const fast_lbl = b.fresh();
         const tail_lbl = b.fresh();
         const inner_merge = b.fresh();
         try Builder.emit(&b.body, allocator, Op.selection_merge, &.{ inner_merge, 0 });
-        try Builder.emit(&b.body, allocator, Op.branch_conditional, &.{ full4, fast_lbl, tail_lbl });
+        try Builder.emit(&b.body, allocator, Op.branch_conditional, &.{ full_vec, fast_lbl, tail_lbl });
 
-        // Fast 4-pixel coalesced interior branch
+        // Fast 2- or 4-pixel coalesced interior branch
         try Builder.emit(&b.body, allocator, Op.label, &.{fast_lbl});
         const x0_i32 = try b.op1(Op.bitcast, b.t_i32, x0_u32);
 
@@ -2005,24 +2268,25 @@ pub fn emitSpirv(
         const lane_clip_vals = try allocator.alloc([4]u32, key.src_fmts.len);
         defer allocator.free(lane_clip_vals);
         for (key.src_fmts, 0..) |sf, ci| {
-            lane_clip_vals[ci] = try b.emitSampleLoadVec4(clip_ptrs[ci], clip_strides[ci], gx_u32, gy_u32, sf, clip_load_tys[ci]);
+            lane_clip_vals[ci] = try b.emitSampleLoadVecN(clip_ptrs[ci], clip_strides[ci], gx_u32, gy_u32, sf, clip_load_tys[ci], vec_w);
         }
 
         const cur_lane_clips = try allocator.alloc(u32, key.src_fmts.len);
         defer allocator.free(cur_lane_clips);
-        var res_lanes: [4]u32 = undefined;
-        for (0..4) |lane| {
+        var res_lanes: [4]u32 = .{ 0, 0, 0, 0 };
+        for (0..vec_w) |lane| {
             for (0..key.src_fmts.len) |ci| cur_lane_clips[ci] = lane_clip_vals[ci][lane];
             const lx_i = if (lane == 0) x0_i32 else try b.op2(Op.i_add, b.t_i32, x0_i32, try b.constI32(@intCast(lane)));
             res_lanes[lane] = try b.emitDagEval(key, lx_i, gy_i32, width_i32, height_i32, clip_ptrs, clip_strides, uniform_ids, cur_lane_clips, null);
         }
-        try b.emitSampleStoreVec4(dst_ptr, dst_stride, gx_u32, gy_u32, res_lanes, key.value_types[key.root], key.dst_fmt);
+        try b.emitSampleStoreVecN(dst_ptr, dst_stride, gx_u32, gy_u32, res_lanes, key.value_types[key.root], key.dst_fmt, key.opt_int, vec_w);
         try Builder.emit(&b.body, allocator, Op.branch, &.{inner_merge});
 
-        // Right-edge scalar tail (1..3 pixels)
+        // Right-edge scalar tail (1 pixel for vec2, 1..3 pixels for vec4; branchless/unrolled avoids loop-carried reg pressure).
         try Builder.emit(&b.body, allocator, Op.label, &.{tail_lbl});
         const row_base = try b.op2(Op.i_mul, b.t_u32, gy_u32, dst_stride);
-        for (0..3) |lane| {
+        const tail_iters: usize = if (vec_w == 2) 1 else 3;
+        for (0..tail_iters) |lane| {
             const xk_u = if (lane == 0) x0_u32 else try b.op2(Op.i_add, b.t_u32, x0_u32, try b.constU32(@intCast(lane)));
             var t_body: u32 = 0;
             var t_end: u32 = 0;
@@ -2132,16 +2396,20 @@ test "emitSpirv passes spirv-val for scalar, vec4, smem halo tile, hw_f16_rte, a
         opt: bool,
         src_fmt: ast.SampleFormat,
         dst_fmt: ast.SampleFormat,
-        vec4: bool = false,
+        vec_w: u8 = 1,
         smem: bool = false,
         hw_f16: bool = false,
     }{
-        .{ .expr = "x 65535 / 2.2 pow 65535 *", .nclips = 1, .opt = false, .src_fmt = .{ .is_float = false, .bits_per_sample = 16 }, .dst_fmt = .{ .is_float = false, .bits_per_sample = 16 }, .vec4 = true },
-        .{ .expr = "x abs 2.2 pow", .nclips = 1, .opt = false, .src_fmt = .{ .is_float = true, .bits_per_sample = 16 }, .dst_fmt = .{ .is_float = true, .bits_per_sample = 16 }, .vec4 = true, .hw_f16 = true },
+        .{ .expr = "x 65535 / 2.2 pow 65535 *", .nclips = 1, .opt = false, .src_fmt = .{ .is_float = false, .bits_per_sample = 16 }, .dst_fmt = .{ .is_float = false, .bits_per_sample = 16 }, .vec_w = 4 },
+        .{ .expr = "x abs 2.2 pow", .nclips = 1, .opt = false, .src_fmt = .{ .is_float = true, .bits_per_sample = 16 }, .dst_fmt = .{ .is_float = true, .bits_per_sample = 16 }, .vec_w = 4, .hw_f16 = true },
+        .{ .expr = "x abs 2.2 pow", .nclips = 1, .opt = false, .src_fmt = .{ .is_float = true, .bits_per_sample = 16 }, .dst_fmt = .{ .is_float = true, .bits_per_sample = 16 }, .vec_w = 2, .hw_f16 = true },
+        .{ .expr = "x 0.3 * y 0.7 * +", .nclips = 2, .opt = false, .src_fmt = .{ .is_float = true, .bits_per_sample = 32 }, .dst_fmt = .{ .is_float = true, .bits_per_sample = 32 }, .vec_w = 2 },
+        .{ .expr = "x 0.3 * y 0.7 * +", .nclips = 2, .opt = false, .src_fmt = .{ .is_float = true, .bits_per_sample = 32 }, .dst_fmt = .{ .is_float = true, .bits_per_sample = 32 }, .vec_w = 4 },
+        .{ .expr = "x y + 1 +", .nclips = 2, .opt = true, .src_fmt = .{ .is_float = false, .bits_per_sample = 32 }, .dst_fmt = .{ .is_float = false, .bits_per_sample = 32 }, .vec_w = 2 },
         .{ .expr = "x sin x cos + x tan + x atan + x asin + x acos + x exp + x exp2 + x log + x log2 + x sqrt + x rsqrt + x y atan2 + x y % + x y copysign + x sgn + x trunc + x floor + x ceil + x round +", .nclips = 2, .opt = false, .src_fmt = .{ .is_float = true, .bits_per_sample = 32 }, .dst_fmt = .{ .is_float = true, .bits_per_sample = 16 }, .hw_f16 = true },
-        .{ .expr = "x y + x y - * x y min + x y max + x y bitand + x y bitor + x bitnot xor not x sgn + x abs + x neg +", .nclips = 2, .opt = true, .src_fmt = .{ .is_float = false, .bits_per_sample = 8 }, .dst_fmt = .{ .is_float = false, .bits_per_sample = 8 }, .vec4 = true },
+        .{ .expr = "x y + x y - * x y min + x y max + x y bitand + x y bitor + x bitnot xor not x sgn + x abs + x neg +", .nclips = 2, .opt = true, .src_fmt = .{ .is_float = false, .bits_per_sample = 8 }, .dst_fmt = .{ .is_float = false, .bits_per_sample = 8 }, .vec_w = 4 },
         .{ .expr = "x[-2,-2]:m x[-1,-2]:m + x[0,-2]:m + x[1,-2]:m + x[2,-2]:m + x[-2,-1]:m + x[-1,-1]:m + x[0,-1]:m + x[1,-1]:m + x[2,-1]:m + x[-2,0]:m + x[-1,0]:m + x + x[1,0]:m + x[2,0]:m + 15 /", .nclips = 1, .opt = false, .src_fmt = .{ .is_float = false, .bits_per_sample = 16 }, .dst_fmt = .{ .is_float = false, .bits_per_sample = 16 }, .smem = true },
-        .{ .expr = "src0 src1 + src2 + src3 + src4 + src5 + src6 + src7 + src8 + src9 +", .nclips = 10, .opt = false, .src_fmt = .{ .is_float = false, .bits_per_sample = 16 }, .dst_fmt = .{ .is_float = false, .bits_per_sample = 16 }, .vec4 = true },
+        .{ .expr = "src0 src1 + src2 + src3 + src4 + src5 + src6 + src7 + src8 + src9 +", .nclips = 10, .opt = false, .src_fmt = .{ .is_float = false, .bits_per_sample = 16 }, .dst_fmt = .{ .is_float = false, .bits_per_sample = 16 }, .vec_w = 4 },
     };
 
     for (cases) |c| {
@@ -2157,10 +2425,10 @@ test "emitSpirv passes spirv-val for scalar, vec4, smem halo tile, hw_f16_rte, a
         defer info.deinit(alloc);
         var plan = try gpu_ir.buildPlan(alloc, &prog, &info, src_fmts, c.dst_fmt);
         defer plan.deinit(alloc);
-        if (c.vec4) plan.key.vec_width = 4;
+        plan.key.vec_width = c.vec_w;
         if (c.smem) plan.key.smem_clip = detectSmemTile(&plan.key, 32, 8, 64, 64).?.clip;
 
-        const spv = try emitSpirv(alloc, &plan.key, .{ .hw_f16_rte = c.hw_f16, .denorm_preserve_f16 = c.hw_f16 });
+        const spv = try emitSpirv(alloc, &plan.key, .{ .shader_float_16 = c.hw_f16, .hw_f16_rte = c.hw_f16, .denorm_preserve_f16 = c.hw_f16 });
         defer alloc.free(spv);
         try validateWithSpirvVal(alloc, spv);
     }
