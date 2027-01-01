@@ -430,7 +430,7 @@ def test_gpu_scale_operators(core: vs.Core):
         assert np.array_equal(cp_8f[0], gp_8f[0]) and np.array_equal(cp_8f[1], gp_8f[1])
         assert int(gp_8f[0][0, 0]) == 25700 and int(gp_8f[1][0, 0]) == 25572
 
-    # 2. `opt=1` scale_delta:x:10 (GRAY8) and scale_delta:8 (GRAY10) flipping limited <-> full on GPU (auto-rounded & clamped)!
+    # 2. `opt=1` scale_delta:x:10 (GRAY8) and scale_delta:8 (GRAY10) flipping limited <-> full on GPU!
     g8 = with_range(_make_noise_clip(core, vs.GRAY8, 32, 16, length=2, seed=801), lambda n: n)
     g10 = with_range(_make_noise_clip(core, vs.GRAY10, 32, 16, length=2, seed=802), lambda n: n)
     for opt in (0, 1):
@@ -460,7 +460,7 @@ def test_gpu_scale_operators(core: vs.Core):
     for fn in (0, 1):
         cp, gp = _eval_pair(core, [yps_3], ["0.05 scale_delta:x:8"], format=vs.YUV420PS, frame_n=fn)
         for a, b in zip(cp, gp):
-            assert np.array_equal(a, b)
+            _assert_close_f32(a, b, max_ulp=1)
 
     # 4. Multi-clip normalized blend + YUV444P8/RGB24 missing `_Range` + 3 distinct `_Range` clips.
     c8 = with_range(_make_noise_clip(core, vs.YUV420P8, 32, 16, length=2, seed=820), lambda n: n)
@@ -491,7 +491,7 @@ def test_gpu_scale_operators(core: vs.Core):
         cp, gp = _eval_pair(core, [cx, cy, cz], ["10 scale_delta:8:x 10 scale_delta:8:y + 10 scale_delta:8:z +"], frame_n=fn)
         assert np.array_equal(cp[0], gp[0])
 
-    # 5. Auto-rounded & auto-clamped fractional threshold + out-of-range + OOR 10-bit identity + per-pixel runtime clamp on GPU.
+    # 5. Fractional, negative and out-of-range results + OOR 10-bit identity + per-pixel scaling on GPU.
     g10_201 = with_range(core.std.BlankClip(format=vs.GRAY10, width=16, height=8, length=2, color=[201]), lambda n: n)
     for fn in (0, 1):
         for expr in (
@@ -502,17 +502,15 @@ def test_gpu_scale_operators(core: vs.Core):
             "2.0 scale_mask:32",
         ):
             cp, gp = _eval_pair(core, [g10_201], [expr], format=vs.GRAYS, frame_n=fn)
-            assert np.array_equal(cp[0], gp[0]), f"GPU round/clamp mismatch for {expr!r} fn={fn}"
-    # Verify exact auto-clamp on GPU (writing to GRAYS proves scale_* itself clamped to [0, 1023], not frame store):
+            _assert_close_f32(cp[0], gp[0], max_ulp=2)
     _, gp_neg = _eval_pair(core, [g10_201], ["-5 scale_value:8"], format=vs.GRAYS, frame_n=1)
     _, gp_hi = _eval_pair(core, [g10_201], ["300 scale_value:8"], format=vs.GRAYS, frame_n=1)
-    assert float(gp_neg[0][0, 0]) == 0.0 and float(gp_hi[0][0, 0]) == 1023.0
-    # Verify auto-round boundary: limited frame 0 (`50*4 = 200`, `201 > 200` -> 1) vs full frame 1 (`round(200.588) = 201`, `201 > 201` -> 0):
+    assert abs(float(gp_neg[0][0, 0]) + 21 * 1023 / 219) < 1e-3 and abs(float(gp_hi[0][0, 0]) - 284 * 1023 / 219) < 1e-3
     _, gp_lim = _eval_pair(core, [g10_201], ["x 50 scale_delta:8 >"], frame_n=0)
     _, gp_full = _eval_pair(core, [g10_201], ["x 50 scale_delta:8 >"], frame_n=1)
-    assert int(gp_lim[0][0, 0]) == 1 and int(gp_full[0][0, 0]) == 0
+    assert int(gp_lim[0][0, 0]) == 1 and int(gp_full[0][0, 0]) == 1
 
-    # OOR 10-bit pixel (2000 in uint16) clamped to 1023 on identity scale ops on GPU (opt=0 & opt=1):
+    # OOR 10-bit pixel (2000 in uint16) unchanged by identity scale ops on GPU (opt=0 & opt=1):
     def write_oor10(n: int, f: vs.VideoFrame) -> vs.VideoFrame:
         out = f.copy()
         arr = np.asarray(out[0])
@@ -524,20 +522,20 @@ def test_gpu_scale_operators(core: vs.Core):
     g10_oor = g10_oor.std.ModifyFrame(g10_oor, write_oor10)
     for opt in (0, 1):
         cp, gp = _eval_pair(core, [g10_oor], ["x scale_value:x:x"], format=vs.GRAYS, opt=opt)
-        assert np.array_equal(cp[0], gp[0]) and np.all(gp[0][:, :8] == 1023.0) and np.all(gp[0][:, 8:] == 500.0)
+        assert np.array_equal(cp[0], gp[0]) and np.all(gp[0][:, :8] == 2000.0) and np.all(gp[0][:, 8:] == 500.0)
 
-    # Non-constant per-pixel runtime round + clamp & reverse `clip -> fixed` on GPU:
+    # Non-constant per-pixel scaling & reverse `clip -> fixed` on GPU:
     g16_noise = with_range(_make_noise_clip(core, vs.GRAY16, 33, 15, length=2, seed=830), lambda n: n)
     for fn in (0, 1):
         for expr in ("x 100 - scale_delta:x:16", "x 0.5 + scale_mask:x:x"):
             cp, gp = _eval_pair(core, [g8], [expr], format=vs.GRAYS, frame_n=fn)
-            assert np.array_equal(cp[0], gp[0]), f"GPU per-pixel clamp mismatch {expr!r} fn={fn}"
+            assert np.array_equal(cp[0], gp[0]), f"GPU per-pixel mismatch {expr!r} fn={fn}"
         for expr in ("x 2 * scale_value:x:10", "x scale_value:x:8", "x scale_mask:x:8"):
             cp, gp = _eval_pair(core, [g16_noise], [expr], format=vs.GRAYS, frame_n=fn)
             _assert_close_f32(cp[0], gp[0], max_ulp=1)
 
     # 6. CPU vs GPU `opt=1` exact i32 parity for integer-output scale_* (incl. >2^24 exact arithmetic,
-    #    8->16 exact-int dynamic scale_value chroma, scale_mask, and NaN -> peak).
+    #    8->16 exact-int dynamic scale_value chroma, scale_mask, and NaN passthrough).
     for fn in (0, 1):
         cp_i, gp_i = _eval_pair(
             core,
@@ -552,7 +550,7 @@ def test_gpu_scale_operators(core: vs.Core):
         assert int(gp_i[0][0, 0]) == exp_v
 
         cp_nan, gp_nan = _eval_pair(core, [g16_noise], ["0 0 / scale_delta:8:16"], format=vs.GRAYS, frame_n=fn, opt=1)
-        assert np.array_equal(cp_nan[0], gp_nan[0]) and float(gp_nan[0][0, 0]) == 65535.0
+        assert np.all(np.isnan(cp_nan[0])) and np.all(np.isnan(gp_nan[0]))
 
         for expr in ("x scale_value:x:y y - abs", "x scale_mask:x:y y - abs"):
             cp_m, gp_m = _eval_pair(core, [c8, c16], [expr], format=vs.YUV420P16, frame_n=fn, opt=1)
@@ -562,6 +560,29 @@ def test_gpu_scale_operators(core: vs.Core):
         cp_8_16, gp_8_16 = _eval_pair(core, [c8], ["x scale_value:x:dst"], format=vs.YUV420P16, frame_n=fn, opt=1)
         for a, b in zip(cp_8_16, gp_8_16):
             assert np.array_equal(a, b), f"opt=1 8->16 chroma mismatch fn={fn}"
+
+
+def test_gpu_scale_explicit_round_clamp_matches_old_result(core: vs.Core):
+    """`<scale_op> round 0 peak clip` on GPU equals the former built-in rounding and clamping."""
+    for full in (0, 1):
+        c10 = core.std.BlankClip(format=vs.GRAY10, width=16, height=8, length=1).std.SetFrameProp("_Range", intval=full)
+        c16 = _make_noise_clip(core, vs.GRAY16, 33, 15, length=1, seed=840).std.SetFrameProp("_Range", intval=full)
+        for opt in (0, 1):
+            for expr, old in (
+                ("50 scale_delta:8", (200.0, 201.0)[full]),
+                ("-10 scale_delta:8", 0.0),
+                ("-5 scale_value:8", 0.0),
+                ("300 scale_value:8", 1023.0),
+                ("-1 scale_mask:8", 0.0),
+                ("2.0 scale_mask:32", 1023.0),
+            ):
+                cp, gp = _eval_pair(core, [c10], [f"{expr} round 0 range_max clip"], format=vs.GRAYS, opt=opt)
+                assert np.all(cp[0] == old) and np.all(gp[0] == old), f"{expr!r} full={full} opt={opt}"
+            for expr in ("x 2 * scale_value:x:10", "x 30000 - scale_delta:x:10", "x 2 * scale_mask:x:10"):
+                cp, gp = _eval_pair(core, [c16], [f"{expr} round 0 1023 clip"], format=vs.GRAYS, opt=opt)
+                assert np.array_equal(cp[0], gp[0]), f"{expr!r} full={full} opt={opt}"
+                assert np.all(gp[0] == np.rint(gp[0]))
+                assert gp[0].min() == 0.0 if "delta" in expr else gp[0].max() == 1023.0
 
 
 def test_gpu_residency_and_error_guards(core: vs.Core):

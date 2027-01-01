@@ -114,7 +114,7 @@ Atomic frame-property editor in `akarin` style (`dict=lambda: {...}`, exact `int
 | `v scale_value:<in>[:<out>]` | Offset-aware affine scaling `(v - zero_in) * (span_out / span_in) + zero_out` (uses chroma span/offset on YUV U/V). Unqualified `8`..`16` defaults to limited (`8f`..`16f` for full). |
 | `v scale_mask:<in>[:<out>]` | Full-range mask scaling `v * (peak_full_out / peak_full_in)` (always full range, rejects `l`/`f`). |
 
-For all three `scale_*` operators, integer `<out>` rounds half-to-even and clamps to `[0, (1 << out_bits) - 1]`, while float `<out>` stays unrounded/unclamped `f32`. Under `opt=1`, an integer `<out>` gives an `i32`, so products of 16-bit results can wrap; use `opt=0` for those. In `Select`, `x` refers to `prop_src[0]` and range-dependent `dst` scaling is rejected; in `PropExpr`, evaluation is always plane `0`.
+The `scale_*` operators never round or clamp their result, including for integer `<out>`: negative and fractional deltas are kept, and values outside the format's range pass through. Integer output clips still round half-to-even and clamp when the final pixel is stored. Use `round` or `clip` in the expression when you need `vstools`-style integer thresholds. Under `opt=1`, a result is `i32` only when its input, factor and bias are exact integers in both ranges (products of 16-bit results can then wrap), and `f32` otherwise. In `Select`, `x` refers to `prop_src[0]` and range-dependent `dst` scaling is rejected; in `PropExpr`, evaluation is always plane `0`.
 
 ---
 

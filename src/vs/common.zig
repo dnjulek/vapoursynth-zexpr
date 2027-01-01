@@ -109,7 +109,7 @@ pub fn colorFamilyFromVs(cf: vs.ColorFamily) ?builtins.ColorFamily {
 }
 
 /// Unified per-frame raw `_Range` resolver (`_Range` exact int -> legacy `_ColorRange` -> family default).
-/// Unlike `readFrameIsFullRange`, preserves `_Range` on float clips for `scale_*` operators.
+/// Preserves `_Range` on float clips for `scale_*` operators.
 pub fn readFrameRawIsFullRange(zapi: ZAPI, props: ?*const vs.Map, vf: vs.VideoFormat) bool {
     const cf = colorFamilyFromVs(vf.colorFamily) orelse .gray;
     const opt_range: ?i64 = if (props != null) getOptInt64(zapi, props, "_Range") else null;
@@ -118,12 +118,6 @@ pub fn readFrameRawIsFullRange(zapi: ZAPI, props: ?*const vs.Map, vf: vs.VideoFo
     else
         null;
     return builtins.resolveRawRangeFlag(opt_range, opt_legacy, cf);
-}
-
-/// Unified per-frame `_Range` resolver for scalar built-ins (float formats are always full range).
-pub fn readFrameIsFullRange(zapi: ZAPI, props: ?*const vs.Map, vf: vs.VideoFormat) bool {
-    if (vf.sampleType == .Float) return true;
-    return readFrameRawIsFullRange(zapi, props, vf);
 }
 
 /// Build `ClipMeta` directly from `VideoFormat` without calling `toSampleFormat`, so `Select`/`PropExpr`

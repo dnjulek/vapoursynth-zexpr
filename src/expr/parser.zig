@@ -44,8 +44,7 @@ fn isExactF32Int(v: f32) bool {
 }
 
 /// Sound exact-integer domain for nodes guaranteed to hold a finite exact integer (never NaN/Inf/-0.0)
-/// that is also typed `.i32` under `opt=1`. Uses full u8/u16 container bounds (255/65535) so
-/// unvalidated out-of-range 9..15-bit samples stay clamped safely.
+/// that is also typed `.i32` under `opt=1`. Uses full u8/u16 container bounds (255/65535).
 fn getExactIntBound(nodes: []const ast.Node, idx: ast.NodeIdx, src_metas: []const builtins_mod.ClipMeta) ?ExactIntBound {
     const clipBound = struct {
         fn get(m: builtins_mod.ClipMeta) ?ExactIntBound {
@@ -71,114 +70,39 @@ fn getExactIntBound(nodes: []const ast.Node, idx: ast.NodeIdx, src_metas: []cons
     };
 }
 
-const ScaleClampPlan = struct {
-    need_round: bool = true,
-    need_hi: bool = true,
-    need_lo: bool = true,
-    use_i32_math: bool = false,
-};
-
-fn planScaleClamp(
-    in_bound: ?ExactIntBound,
-    states: []const builtins_mod.ScalePair,
-    out_peak: ?f32,
-    opt_int: bool,
-) ScaleClampPlan {
-    const ib = in_bound orelse return .{};
+fn scaleFitsI32Math(in_bound: ?ExactIntBound, states: []const builtins_mod.ScalePair) bool {
+    const ib = in_bound orelse return false;
     const in_lo_f: f64 = @floatFromInt(ib.lo);
     const in_hi_f: f64 = @floatFromInt(ib.hi);
     const max_exact_f32: f64 = 16_777_216.0;
 
-    var all_exact_int = true;
-    var need_hi = false;
-    var need_lo = false;
-    const peak_f64: f64 = if (out_peak) |p| @floatCast(p) else 0.0;
-
     for (states) |st| {
-        const f64_f: f64 = @floatCast(st.factor);
-        const f64_b: f64 = @floatCast(st.bias);
-        const prod_lo = in_lo_f * f64_f;
-        const prod_hi = in_hi_f * f64_f;
-        const raw_lo = prod_lo + f64_b;
-        const raw_hi = prod_hi + f64_b;
-
-        const st_exact_int = isExactF32Int(st.factor) and isExactF32Int(st.bias) and
-            @abs(prod_lo) <= max_exact_f32 and @abs(prod_hi) <= max_exact_f32 and
-            @abs(raw_lo) <= max_exact_f32 and @abs(raw_hi) <= max_exact_f32;
-        if (!st_exact_int) all_exact_int = false;
-
-        if (out_peak != null) {
-            const hi_ok = if (st_exact_int) raw_hi <= peak_f64 else raw_hi <= peak_f64 - 0.5;
-            const lo_ok = if (st_exact_int) raw_lo >= 0.0 else (raw_lo >= 0.5 or (ib.lo >= 0 and st.bias >= 0.0));
-            if (!hi_ok) need_hi = true;
-            if (!lo_ok) need_lo = true;
-        }
+        if (!isExactF32Int(st.factor) or !isExactF32Int(st.bias)) return false;
+        const factor: f64 = st.factor;
+        const bias: f64 = st.bias;
+        const prod_lo = in_lo_f * factor;
+        const prod_hi = in_hi_f * factor;
+        if (@abs(prod_lo) > max_exact_f32 or @abs(prod_hi) > max_exact_f32) return false;
+        if (@abs(prod_lo + bias) > max_exact_f32 or @abs(prod_hi + bias) > max_exact_f32) return false;
     }
-
-    return .{
-        .need_round = !all_exact_int,
-        .need_hi = need_hi,
-        .need_lo = need_lo,
-        .use_i32_math = opt_int and all_exact_int,
-    };
+    return true;
 }
 
-fn appendRoundClamp(
+fn appendScaleCoeff(
     allocator: std.mem.Allocator,
     prog: *ast.Program,
-    val_idx: ast.NodeIdx,
-    peak_idx: ast.NodeIdx,
+    spec: builtins_mod.BuiltinSpec,
+    value: f32,
+    dynamic: bool,
+    is_i32: bool,
 ) std.mem.Allocator.Error!ast.NodeIdx {
-    const rnd = try prog.appendNode(allocator, .{ .unary = .{ .op = .round, .a = val_idx } });
-    const zero_n = try prog.appendNode(allocator, .{ .const_f32 = 0.0 });
-    const hi_c = try prog.appendNode(allocator, .{ .binary = .{ .op = .min, .a = rnd, .b = peak_idx } });
-    return prog.appendNode(allocator, .{ .binary = .{ .op = .max, .a = hi_c, .b = zero_n } });
-}
-
-fn appendScalePost(
-    allocator: std.mem.Allocator,
-    prog: *ast.Program,
-    raw_idx: ast.NodeIdx,
-    peak: f32,
-    plan: ScaleClampPlan,
-    opt_int: bool,
-) std.mem.Allocator.Error!ast.NodeIdx {
-    var cur = raw_idx;
-    if (plan.use_i32_math) {
-        if (plan.need_hi) {
-            const peak_n = try prog.appendNode(allocator, .{ .const_i32 = @intFromFloat(peak) });
-            cur = try prog.appendNode(allocator, .{ .binary = .{ .op = .min, .a = cur, .b = peak_n } });
-        }
-        if (plan.need_lo) {
-            const zero_n = try prog.appendNode(allocator, .{ .const_i32 = 0 });
-            cur = try prog.appendNode(allocator, .{ .binary = .{ .op = .max, .a = cur, .b = zero_n } });
-        }
-        return cur;
-    }
-    if (opt_int) {
-        // Clamp in f32 first (`min(NaN, peak) == peak`), then `to_i32` rounds half-to-even and converts in one op.
-        if (plan.need_hi) {
-            const peak_n = try prog.appendNode(allocator, .{ .const_f32 = peak });
-            cur = try prog.appendNode(allocator, .{ .binary = .{ .op = .min, .a = cur, .b = peak_n } });
-        }
-        if (plan.need_lo) {
-            const zero_n = try prog.appendNode(allocator, .{ .const_f32 = 0.0 });
-            cur = try prog.appendNode(allocator, .{ .binary = .{ .op = .max, .a = cur, .b = zero_n } });
-        }
-        return prog.appendNode(allocator, .{ .unary = .{ .op = .to_i32, .a = cur } });
-    }
-    if (plan.need_round) {
-        cur = try prog.appendNode(allocator, .{ .unary = .{ .op = .round, .a = cur } });
-    }
-    if (plan.need_hi) {
-        const peak_n = try prog.appendNode(allocator, .{ .const_f32 = peak });
-        cur = try prog.appendNode(allocator, .{ .binary = .{ .op = .min, .a = cur, .b = peak_n } });
-    }
-    if (plan.need_lo) {
-        const zero_n = try prog.appendNode(allocator, .{ .const_f32 = 0.0 });
-        cur = try prog.appendNode(allocator, .{ .binary = .{ .op = .max, .a = cur, .b = zero_n } });
-    }
-    return cur;
+    const node: ast.Node = if (dynamic)
+        .{ .load_builtin = .{ .builtin_idx = try prog.internBuiltin(allocator, spec), .is_i32 = is_i32 } }
+    else if (is_i32)
+        .{ .const_i32 = @intFromFloat(value) }
+    else
+        .{ .const_f32 = value };
+    return prog.appendNode(allocator, node);
 }
 
 pub fn parse(allocator: std.mem.Allocator, source: []const u8, opts: ParseOptions) ParseError!ast.Program {
@@ -196,9 +120,6 @@ pub fn parse(allocator: std.mem.Allocator, source: []const u8, opts: ParseOption
 
     var net_pairs: std.ArrayList(sortnet.Pair) = .empty;
     defer net_pairs.deinit(allocator);
-
-    // Last rounded and clamped scale result, so the final one can leave that work to the integer store.
-    var last_scale: ?struct { clamped: ast.NodeIdx, raw: ast.NodeIdx, peak: f32 } = null;
 
     var lex = lexer.Lexer.init(source);
     while (try lex.next()) |tok| {
@@ -266,57 +187,19 @@ pub fn parse(allocator: std.mem.Allocator, source: []const u8, opts: ParseOption
 
                 if (opts.builtin_ctx) |ctx| {
                     const sa = try builtins_mod.analyzeScale(scale_spec, ctx.src_metas, ctx.dst_meta);
-                    const out_peak = builtins_mod.scaleOutPeak(scale_spec.out_ep, ctx.src_metas, ctx.dst_meta);
-                    const in_bound = getExactIntBound(prog.nodes.items, val_idx, ctx.src_metas);
-                    const single_state = [_]builtins_mod.ScalePair{sa.sample_pair};
-                    const states: []const builtins_mod.ScalePair = if (opts.dynamic_range_builtins)
-                        sa.states[0..sa.state_count]
-                    else
-                        &single_state;
-                    const plan = planScaleClamp(in_bound, states, out_peak, opts.opt_int);
 
                     if (sa.is_always_identity) {
-                        if (out_peak) |peak| {
-                            const cur = try appendScalePost(allocator, &prog, val_idx, peak, plan, opts.opt_int);
-                            if (cur != val_idx) {
-                                last_scale = .{ .clamped = cur, .raw = val_idx, .peak = peak };
-                            }
-                            try stack.append(allocator, cur);
-                        } else {
-                            try stack.append(allocator, val_idx);
-                        }
+                        try stack.append(allocator, val_idx);
                     } else {
-                        const factor_idx = blk_f: {
-                            if (opts.dynamic_range_builtins and !sa.factor_invariant) {
-                                const bi = try prog.internBuiltin(allocator, factor_spec);
-                                break :blk_f try prog.appendNode(allocator, .{ .load_builtin = .{ .builtin_idx = bi, .is_i32 = plan.use_i32_math } });
-                            }
-                            if (plan.use_i32_math) {
-                                break :blk_f try prog.appendNode(allocator, .{ .const_i32 = @intFromFloat(sa.sample_pair.factor) });
-                            }
-                            break :blk_f try prog.appendNode(allocator, .{ .const_f32 = sa.sample_pair.factor });
-                        };
+                        const use_i32_math = opts.opt_int and
+                            scaleFitsI32Math(getExactIntBound(prog.nodes.items, val_idx, ctx.src_metas), sa.states[0..sa.state_count]);
+                        const dyn = opts.dynamic_range_builtins;
+                        const factor_idx = try appendScaleCoeff(allocator, &prog, factor_spec, sa.sample_pair.factor, dyn and !sa.factor_invariant, use_i32_math);
                         var cur = try prog.appendNode(allocator, .{ .binary = .{ .op = .mul, .a = val_idx, .b = factor_idx } });
                         // Omit bias add only when bias is zero across every limited/full combination.
                         if (scale_spec.mode == .value and !sa.bias_always_zero) {
-                            const bias_idx = blk_b: {
-                                if (opts.dynamic_range_builtins and !sa.bias_invariant) {
-                                    const bi = try prog.internBuiltin(allocator, bias_spec);
-                                    break :blk_b try prog.appendNode(allocator, .{ .load_builtin = .{ .builtin_idx = bi, .is_i32 = plan.use_i32_math } });
-                                }
-                                if (plan.use_i32_math) {
-                                    break :blk_b try prog.appendNode(allocator, .{ .const_i32 = @intFromFloat(sa.sample_pair.bias) });
-                                }
-                                break :blk_b try prog.appendNode(allocator, .{ .const_f32 = sa.sample_pair.bias });
-                            };
+                            const bias_idx = try appendScaleCoeff(allocator, &prog, bias_spec, sa.sample_pair.bias, dyn and !sa.bias_invariant, use_i32_math);
                             cur = try prog.appendNode(allocator, .{ .binary = .{ .op = .add, .a = cur, .b = bias_idx } });
-                        }
-                        if (out_peak) |peak| {
-                            const raw = cur;
-                            cur = try appendScalePost(allocator, &prog, raw, peak, plan, opts.opt_int);
-                            if (cur != raw) {
-                                last_scale = .{ .clamped = cur, .raw = raw, .peak = peak };
-                            }
                         }
                         try stack.append(allocator, cur);
                     }
@@ -333,8 +216,7 @@ pub fn parse(allocator: std.mem.Allocator, source: []const u8, opts: ParseOption
                     }
                     try stack.append(allocator, cur);
                 } else {
-                    // Select / PropExpr: always emit factor (and bias for scale_value) as `.builtin` prop slots,
-                    // rounding and clamping to `[0, out_peak]` when `<out>` resolves to an integer format.
+                    // Select / PropExpr: always emit factor (and bias for scale_value) as `.builtin` prop slots.
                     _ = try prog.internBuiltin(allocator, factor_spec);
                     const f_prop = try prog.internBuiltinProp(allocator, factor_spec);
                     const f_idx = try prog.appendNode(allocator, .{ .load_prop = f_prop });
@@ -344,22 +226,6 @@ pub fn parse(allocator: std.mem.Allocator, source: []const u8, opts: ParseOption
                         const b_prop = try prog.internBuiltinProp(allocator, bias_spec);
                         const b_idx = try prog.appendNode(allocator, .{ .load_prop = b_prop });
                         cur = try prog.appendNode(allocator, .{ .binary = .{ .op = .add, .a = cur, .b = b_idx } });
-                    }
-                    switch (scale_spec.out_ep) {
-                        .fixed_float => {},
-                        .fixed_int => |fi| {
-                            const peak_f: f32 = @floatFromInt((@as(u32, 1) << @intCast(fi.bits)) - 1);
-                            const peak_n = try prog.appendNode(allocator, .{ .const_f32 = peak_f });
-                            cur = try appendRoundClamp(allocator, &prog, cur, peak_n);
-                        },
-                        .clip, .dst => {
-                            const peak_spec: builtins_mod.BuiltinSpec = .{ .scale = .{ .spec = scale_spec, .component = .out_peak } };
-                            _ = try prog.internBuiltin(allocator, peak_spec);
-                            const p_prop = try prog.internBuiltinProp(allocator, peak_spec);
-                            const peak_idx = try prog.appendNode(allocator, .{ .load_prop = p_prop });
-                            const clamped = try appendRoundClamp(allocator, &prog, cur, peak_idx);
-                            cur = try prog.appendNode(allocator, .{ .ternary = .{ .op = .select, .a = peak_idx, .b = clamped, .c = cur } });
-                        },
                     }
                     try stack.append(allocator, cur);
                 }
@@ -708,14 +574,6 @@ pub fn parse(allocator: std.mem.Allocator, source: []const u8, opts: ParseOption
     if (stack.items.len == 0) return error.EmptyExpression;
     if (stack.items.len > 1) return error.StackNotEmpty;
     prog.root = stack.items[0];
-    // An integer store rounds half-to-even and clamps to its own peak, so repeating both at the root is redundant.
-    if (last_scale) |ls| {
-        if (ls.clamped == prog.root) {
-            if (builtins_mod.scaleOutPeak(.dst, &.{}, opts.builtin_ctx.?.dst_meta)) |dst_peak| {
-                if (dst_peak <= ls.peak) prog.root = ls.raw;
-            }
-        }
-    }
     return prog;
 }
 
@@ -845,8 +703,8 @@ test "parser handles basic, spatial, var, sort289, sort1025, and 5000-op chain" 
         try std.testing.expect(p_sel.props.items[1] == .builtin);
         try std.testing.expectEqual(@as(usize, 2), p_sel.builtins.items.len);
 
-        // Scaling operators: identity folding (integer pixel stays no-op, float const rounds on int out),
-        // chroma dynamic bias retention, f32-only opt=1 typing, and no round on float out.
+        // Scaling operators: identity folding (always a no-op), chroma dynamic bias retention,
+        // exact-int vs f32 opt=1 typing, and no round or clamp on any `<out>`.
         var p_id0 = try parse(allocator, "x scale_value:x:x", .{ .num_clips = 1, .opt_int = false, .builtin_ctx = &ctx_u8 });
         defer p_id0.deinit(allocator);
         try std.testing.expectEqual(ast.Node{ .load_clip = 0 }, p_id0.nodes.items[p_id0.root]);
@@ -856,15 +714,10 @@ test "parser handles basic, spatial, var, sort289, sort1025, and 5000-op chain" 
         defer p_id1.deinit(allocator);
         try std.testing.expectEqual(ast.Node{ .load_clip = 0 }, p_id1.nodes.items[p_id1.root]);
 
-        // Non-root identity fractional const emits clamp(round(val), 0, peak); root elides redundant round+clamp on int dst.
         var p_id_frac = try parse(allocator, "1.5 scale_delta:8 1 +", .{ .num_clips = 1, .opt_int = false, .builtin_ctx = &ctx_u8 });
         defer p_id_frac.deinit(allocator);
         const id_add = p_id_frac.nodes.items[p_id_frac.root].binary;
-        const id_max = p_id_frac.nodes.items[id_add.a].binary;
-        try std.testing.expectEqual(.max, id_max.op);
-        const id_min = p_id_frac.nodes.items[id_max.a].binary;
-        try std.testing.expectEqual(.min, id_min.op);
-        try std.testing.expectEqual(.round, p_id_frac.nodes.items[id_min.a].unary.op);
+        try std.testing.expectEqual(ast.Node{ .const_f32 = 1.5 }, p_id_frac.nodes.items[id_add.a]);
 
         var p_id_root = try parse(allocator, "1.5 scale_delta:8", .{ .num_clips = 1, .opt_int = false, .builtin_ctx = &ctx_u8 });
         defer p_id_root.deinit(allocator);
@@ -874,8 +727,8 @@ test "parser handles basic, spatial, var, sort289, sort1025, and 5000-op chain" 
         defer p_flt_out.deinit(allocator);
         try std.testing.expectEqual(.mul, p_flt_out.nodes.items[p_flt_out.root].binary.op);
 
-        // 16-bit YUV chroma `100 scale_value:8` has bias=0 limited vs non-zero full (in [24576, 25600] ⊆ [0, 65535]):
-        // GPU dynamic mode emits `to_i32(mul + bias)` (no redundant clamps, both `.load_builtin` nodes typed `is_i32 = false`).
+        // 16-bit YUV chroma `100 scale_value:8` has bias=0 limited vs non-zero full:
+        // GPU dynamic mode emits `mul + bias` (both `.load_builtin` nodes typed `is_i32 = false`).
         const yuv16_u: builtins_mod.ClipMeta = .{
             .is_float = false,
             .bits_per_sample = 16,
@@ -894,26 +747,36 @@ test "parser handles basic, spatial, var, sort289, sort1025, and 5000-op chain" 
         defer p_gpu_chroma.deinit(allocator);
         try std.testing.expectEqual(@as(usize, 2), p_gpu_chroma.builtins.items.len);
         const outer_add = p_gpu_chroma.nodes.items[p_gpu_chroma.root].binary;
-        const root_toi = p_gpu_chroma.nodes.items[outer_add.a].unary;
-        try std.testing.expectEqual(.to_i32, root_toi.op);
-        const root_add = p_gpu_chroma.nodes.items[root_toi.a].binary;
+        const root_add = p_gpu_chroma.nodes.items[outer_add.a].binary;
         try std.testing.expectEqual(.add, root_add.op);
         try std.testing.expectEqual(false, p_gpu_chroma.nodes.items[root_add.b].load_builtin.is_i32);
         const mul_node = p_gpu_chroma.nodes.items[root_add.a].binary;
         try std.testing.expectEqual(.mul, mul_node.op);
         try std.testing.expectEqual(false, p_gpu_chroma.nodes.items[mul_node.b].load_builtin.is_i32);
 
-        // When final `100 scale_value:8` is root on matching integer dst, redundant `to_i32` is elided.
-        var p_gpu_root = try parse(allocator, "100 scale_value:8", .{
-            .num_clips = 1,
-            .opt_int = true,
-            .builtin_ctx = &ctx_u16_u,
-            .dynamic_range_builtins = true,
-        });
-        defer p_gpu_root.deinit(allocator);
-        try std.testing.expectEqual(.add, p_gpu_root.nodes.items[p_gpu_root.root].binary.op);
+        for ([_]bool{ false, true }) |full| {
+            const g8: builtins_mod.ClipMeta = .{
+                .is_float = false,
+                .bits_per_sample = 8,
+                .color_family = .gray,
+                .plane_idx = 0,
+                .is_full_range = full,
+                .raw_is_full_range = full,
+            };
+            const ctx_g8: builtins_mod.ResolveContext = .{ .src_metas = &.{g8}, .dst_meta = g8, .opt_int = true };
+            var p_8_10 = try parse(allocator, "-50 scale_delta:8:x x scale_delta:x:10 +", .{
+                .num_clips = 1,
+                .opt_int = true,
+                .builtin_ctx = &ctx_g8,
+            });
+            defer p_8_10.deinit(allocator);
+            const sum = p_8_10.nodes.items[p_8_10.root].binary;
+            try std.testing.expectEqual(ast.Node{ .const_i32 = -50 }, p_8_10.nodes.items[sum.a]);
+            const mul = p_8_10.nodes.items[sum.b].binary;
+            try std.testing.expect(p_8_10.nodes.items[mul.b] == .const_f32);
+        }
 
-        // Exact integer `scale_mask:x:y` (u8 -> u16) elides round/min/max and uses `const_i32(257)` under `opt=1`.
+        // Exact integer `scale_mask:x:y` (u8 -> u16) uses `const_i32(257)` under `opt=1`.
         const ctx_8_16: builtins_mod.ResolveContext = .{ .src_metas = &.{ u8_meta, yuv16_u }, .dst_meta = yuv16_u, .opt_int = true };
         var p_mask_i32 = try parse(allocator, "x scale_mask:x:y y - abs", .{
             .num_clips = 2,

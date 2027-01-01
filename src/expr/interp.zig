@@ -2,7 +2,7 @@
 //!
 //! Single semantic source of truth per target ISA tier (`use_fma`, `isa_family`).
 //! Shared arithmetic helpers (`minF32`, `maxF32`, `roundEvenF32`, `cvtRoundF32ToI32`,
-//! `cvtTruncF32ToI32`, `modF32`, and polynomial transcendentals) are reused directly
+//! `modF32`, and polynomial transcendentals) are reused directly
 //! by `lower.zig` and `optimize.zig`.
 
 const std = @import("std");
@@ -102,11 +102,6 @@ pub inline fn roundEvenF32(x: f32) f32 {
 /// ISA-native half-to-even `f32 -> i32` matching `cvtps2dq` (x86) and `fcvtns` (AArch64) (X2, T7).
 pub inline fn cvtRoundF32ToI32(profile: TargetProfile, x: f32) i32 {
     return cvtRoundedF32ToI32(profile, roundEvenF32(x));
-}
-
-/// ISA-native truncating `f32 -> i32` matching `cvttps2dq` (x86) and `fcvtzs` (AArch64) (X2, T7).
-pub inline fn cvtTruncF32ToI32(profile: TargetProfile, x: f32) i32 {
-    return cvtRoundedF32ToI32(profile, if (std.math.isNan(x)) x else @trunc(x));
 }
 
 inline fn cvtRoundedF32ToI32(profile: TargetProfile, r: f32) i32 {
@@ -659,7 +654,6 @@ pub fn evalUnaryF32(profile: TargetProfile, op: ast.UnaryOp, a: f32) f32 {
         .asin => asinApprox(profile, a),
         .acos => acosApprox(profile, a),
         .to_f32 => a,
-        .to_i32 => if (std.math.isNan(a)) roundNanF32(profile, a) else roundEvenF32(a),
     };
 }
 
@@ -718,15 +712,13 @@ pub fn evalUnaryVal(profile: TargetProfile, op: ast.UnaryOp, a: EvalVal, opt_int
                 .sgn => return .{ .i = if (iv > 0) 1 else if (iv < 0) -1 else 0 },
                 .not => return .{ .i = if (iv <= 0) 1 else 0 },
                 .bitnot => return .{ .i = ~iv },
-                .to_i32 => return .{ .i = iv },
                 else => {},
             }
         } else {
-            // D10 / akarin `opt=1`: `not`, `bitnot`, and `to_i32` always produce `i32` even on float inputs.
+            // D10 / akarin `opt=1`: `not` and `bitnot` always produce `i32` even on float inputs.
             switch (op) {
                 .not => return .{ .i = if (a.f <= 0.0) 1 else 0 },
                 .bitnot => return .{ .i = ~cvtRoundF32ToI32(profile, a.f) },
-                .to_i32 => return .{ .i = cvtRoundF32ToI32(profile, a.f) },
                 else => {},
             }
         }

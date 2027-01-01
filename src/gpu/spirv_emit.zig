@@ -1610,14 +1610,12 @@ const Builder = struct {
                                 },
                                 .not => try self.op3(Op.select, self.t_i32, try self.op2(Op.s_less_than_equal, self.t_bool, va, try self.constI32(0)), try self.constI32(1), try self.constI32(0)),
                                 .bitnot => try self.op1(Op.bit_not, self.t_i32, va),
-                                .to_i32 => va,
                                 else => unreachable,
                             };
                         } else {
                             break :blk switch (u.op) {
                                 .not => try self.op3(Op.select, self.t_i32, try self.op2(Op.f_ord_less_than_equal, self.t_bool, va, try self.constF32(0.0)), try self.constI32(1), try self.constI32(0)),
                                 .bitnot => try self.op1(Op.bit_not, self.t_i32, try self.cvtRoundF32ToI32(va)),
-                                .to_i32 => try self.op1(Op.convert_f_to_s, self.t_i32, try self.glsl1(Glsl.round_even, self.t_f32, va)),
                                 else => unreachable,
                             };
                         }
@@ -1654,7 +1652,6 @@ const Builder = struct {
                         .asin => try self.emitAsin(fa),
                         .acos => try self.emitAcos(fa),
                         .to_f32 => fa,
-                        .to_i32 => try self.glsl1(Glsl.round_even, self.t_f32, fa),
                     };
                 },
                 .binary => |bin| blk: {

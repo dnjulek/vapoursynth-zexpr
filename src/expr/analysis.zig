@@ -249,9 +249,9 @@ pub fn analyze(
             },
             .unary => |u| {
                 const ta = res.value_types.items[u.a];
-                // V7: under `opt=1`, `not`, `bitnot`, and `to_i32` always yield `i32` even for float operands.
+                // V7: under `opt=1`, `not` and `bitnot` always yield `i32` even for float operands.
                 const always_i32 = prog.opt_int and switch (u.op) {
-                    .not, .bitnot, .to_i32 => true,
+                    .not, .bitnot => true,
                     else => false,
                 };
                 const stays_i32 = prog.opt_int and ta == .i32 and switch (u.op) {
@@ -297,7 +297,7 @@ pub fn analyze(
                 .exp2, .log2 => 16,
                 .sqrt => 5,
                 .rsqrt => 4,
-                .to_f32, .to_i32 => 0,
+                .to_f32 => 0,
                 else => 1,
             },
             .binary => |b| switch (b.op) {

@@ -13,8 +13,7 @@
 //! - Scalar targets: `<clip>:<const>` (`x`..`w`, `srcN`), `dst:<const>`, or bare `<const>` (= `x:<const>`).
 //! - Integer `8..16`-bit scalar targets produce exact `i32` (`i32_val != null`, emitting `.const_i32` under `opt=1`).
 //! - Float (`f16`/`f32`) scalar targets and ALL scale factors/biases always leave `i32_val = null` (f32).
-//! - Integer `<out>` scale endpoints round half-to-even and clamp to `[0, (1 << out_bits) - 1]` (matching `vstools`);
-//!   float `<out>` stays unrounded and unclamped f32.
+//! - Scale results are never rounded or clamped, for integer and float `<out>` alike.
 //! - Unqualified fixed integer endpoints (`8`..`16`):
 //!   - `scale_delta` inherits the paired clip's raw `_Range` (even when that clip is float), defaulting limited if both endpoints are fixed.
 //!   - `scale_value` defaults bare `8`..`16` to limited (use `8f`..`16f` for full), matching `vstools.scale_value`.
@@ -128,7 +127,6 @@ pub const ScaleSpec = struct {
 pub const ScaleComponent = enum(u8) {
     factor,
     bias,
-    out_peak,
 };
 
 pub const ScalarSpec = struct {
@@ -332,17 +330,6 @@ pub fn resolveRawRangeFlag(
     return color_family == .rgb;
 }
 
-/// Effective `_Range` resolver for scalar `plane_min`/`plane_max` (float formats are always full range).
-pub fn resolveRangeFlag(
-    opt_range: ?i64,
-    opt_legacy_color_range: ?i64,
-    is_float: bool,
-    color_family: ColorFamily,
-) bool {
-    if (is_float) return true;
-    return resolveRawRangeFlag(opt_range, opt_legacy_color_range, color_family);
-}
-
 /// Resolve a scalar built-in constant directly from its target's `ClipMeta`.
 pub fn resolveMeta(kind: BuiltinKind, meta: ClipMeta) ResolveError!BuiltinVal {
     const is_chroma = meta.color_family == .yuv and meta.plane_idx > 0;
@@ -448,19 +435,6 @@ fn resolveScaleEndpoint(
             break :blk .{ .is_float = false, .bits = fi.bits, .is_full = is_full };
         },
     };
-}
-
-/// Returns the full-range integer peak `(1 << out_bits) - 1` when `out_ep` is an integer endpoint,
-/// or `null` when `out_ep` is float (no rounding or clamping).
-pub fn scaleOutPeak(out_ep: ScaleEndpoint, src_metas: []const ClipMeta, dst_meta: ClipMeta) ?f32 {
-    const bits: u8 = switch (out_ep) {
-        .clip => |cid| if (src_metas[cid].is_float) return null else src_metas[cid].bits_per_sample,
-        .dst => if (dst_meta.is_float) return null else dst_meta.bits_per_sample,
-        .fixed_int => |fi| fi.bits,
-        .fixed_float => return null,
-    };
-    if (bits < 8 or bits > 16) return null;
-    return @floatFromInt((@as(u32, 1) << @intCast(bits)) - 1);
 }
 
 fn scaleIsChroma(spec: ScaleSpec, src_metas: []const ClipMeta, dst_meta: ClipMeta) bool {
@@ -727,12 +701,10 @@ pub fn rangeClipIds(
             break :blk out;
         },
         .scale => |s| blk: {
-            if (s.component == .out_peak) break :blk .{};
             const info = try analyzeScale(s.spec, src_metas, dst_meta);
             break :blk switch (s.component) {
                 .factor => info.factor_range_clips,
                 .bias => info.bias_range_clips,
-                .out_peak => unreachable,
             };
         },
     };
@@ -746,10 +718,7 @@ pub fn dependsOnDstRange(
 ) ResolveError!bool {
     return switch (spec) {
         .scalar => |sc| sc.target == .dst and isRangeKind(sc.kind),
-        .scale => |s| if (s.component == .out_peak)
-            false
-        else
-            (try analyzeScale(s.spec, src_metas, dst_meta)).depends_on_dst_range,
+        .scale => |s| (try analyzeScale(s.spec, src_metas, dst_meta)).depends_on_dst_range,
     };
 }
 
@@ -763,16 +732,10 @@ pub fn resolveOne(spec: BuiltinSpec, src_metas: []const ClipMeta, dst_meta: Clip
             break :blk resolveMeta(sc.kind, meta);
         },
         .scale => |s| blk: {
-            if (s.component == .out_peak) {
-                try validateScaleEndpoint(s.spec.out_ep, src_metas, dst_meta);
-                const val: f32 = scaleOutPeak(s.spec.out_ep, src_metas, dst_meta) orelse 0.0;
-                break :blk .{ .f32_bits = @bitCast(val), .i32_val = null };
-            }
             const pair = try resolveScalePair(s.spec, src_metas, dst_meta);
             const val = switch (s.component) {
                 .factor => pair.factor,
                 .bias => pair.bias,
-                .out_peak => unreachable,
             };
             // Scale factors and biases are always f32 (`i32_val = null`), even under `opt=1`.
             break :blk .{ .f32_bits = @bitCast(val), .i32_val = null };
@@ -792,32 +755,29 @@ pub fn resolveAll(
     }
 }
 
-test "resolveRangeFlag and resolveRawRangeFlag handle _Range, invalid values, legacy _ColorRange, float, and defaults" {
-    // Float is always full in resolveRangeFlag, but raw preserves _Range.
-    try std.testing.expect(resolveRangeFlag(0, 1, true, .yuv));
-    try std.testing.expect(resolveRangeFlag(null, null, true, .gray));
+test "resolveRawRangeFlag handles _Range, invalid values, legacy _ColorRange, and defaults" {
     try std.testing.expect(!resolveRawRangeFlag(0, 1, .yuv));
     try std.testing.expect(!resolveRawRangeFlag(null, null, .gray));
     try std.testing.expect(resolveRawRangeFlag(null, null, .rgb));
     try std.testing.expect(resolveRawRangeFlag(1, 1, .yuv));
 
     // Exact _Range = 0 (limited) / 1 (full) wins over _ColorRange and family default.
-    try std.testing.expect(!resolveRangeFlag(0, null, false, .rgb));
-    try std.testing.expect(!resolveRangeFlag(0, 0, false, .rgb));
-    try std.testing.expect(resolveRangeFlag(1, null, false, .yuv));
-    try std.testing.expect(resolveRangeFlag(1, 1, false, .gray));
+    try std.testing.expect(!resolveRawRangeFlag(0, null, .rgb));
+    try std.testing.expect(!resolveRawRangeFlag(0, 0, .rgb));
+    try std.testing.expect(resolveRawRangeFlag(1, null, .yuv));
+    try std.testing.expect(resolveRawRangeFlag(1, 1, .gray));
 
     // Invalid _Range values (-1, 2) fall back to _ColorRange / family default.
-    try std.testing.expect(resolveRangeFlag(-1, null, false, .rgb));
-    try std.testing.expect(!resolveRangeFlag(2, null, false, .yuv));
-    try std.testing.expect(resolveRangeFlag(2, 0, false, .yuv));
-    try std.testing.expect(!resolveRangeFlag(-1, 1, false, .rgb));
+    try std.testing.expect(resolveRawRangeFlag(-1, null, .rgb));
+    try std.testing.expect(!resolveRawRangeFlag(2, null, .yuv));
+    try std.testing.expect(resolveRawRangeFlag(2, 0, .yuv));
+    try std.testing.expect(!resolveRawRangeFlag(-1, 1, .rgb));
 
     // Legacy _ColorRange fallback (pre-R74): 1 = limited, 0 = full; invalid ignored.
-    try std.testing.expect(!resolveRangeFlag(null, 1, false, .rgb));
-    try std.testing.expect(resolveRangeFlag(null, 0, false, .yuv));
-    try std.testing.expect(!resolveRangeFlag(null, 99, false, .yuv));
-    try std.testing.expect(resolveRangeFlag(null, -2, false, .rgb));
+    try std.testing.expect(!resolveRawRangeFlag(null, 1, .rgb));
+    try std.testing.expect(resolveRawRangeFlag(null, 0, .yuv));
+    try std.testing.expect(!resolveRawRangeFlag(null, 99, .yuv));
+    try std.testing.expect(resolveRawRangeFlag(null, -2, .rgb));
 }
 
 test "resolveMeta matches vsexprtools ExprToken across integer, float, luma/chroma, limited/full" {
