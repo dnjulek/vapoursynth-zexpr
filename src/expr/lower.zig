@@ -286,6 +286,11 @@ fn runPhaseAOnce(allocator: std.mem.Allocator, prog: *ast.Program, profile: inte
                                     changed = true;
                                     var base = inner.a;
                                     if (isEvenInteger(c1) and !isFiniteInteger(c2)) {
+                                        if (prog.opt_int) {
+                                            const f_idx: ast.NodeIdx = @intCast(new_nodes.items.len);
+                                            try new_nodes.append(allocator, .{ .unary = .{ .op = .to_f32, .a = base } });
+                                            base = f_idx;
+                                        }
                                         const abs_idx: ast.NodeIdx = @intCast(new_nodes.items.len);
                                         try new_nodes.append(allocator, .{ .unary = .{ .op = .abs, .a = base } });
                                         base = abs_idx;

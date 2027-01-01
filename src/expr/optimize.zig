@@ -190,7 +190,10 @@ fn rewriteAndCsePass(
                 }
                 if (u.op == .abs and new_nodes.items[a] == .binary and new_nodes.items[a].binary.op == .copysign) {
                     changed = true;
-                    break :blk try intern(allocator, &new_nodes, &cse, .{ .unary = .{ .op = .abs, .a = new_nodes.items[a].binary.a } });
+                    var mag = new_nodes.items[a].binary.a;
+                    // `copysign` always yields f32; under `opt=1` a bare `abs` of an i32 magnitude would stay i32 and wrap.
+                    if (prog.opt_int) mag = try intern(allocator, &new_nodes, &cse, .{ .unary = .{ .op = .to_f32, .a = mag } });
+                    break :blk try intern(allocator, &new_nodes, &cse, .{ .unary = .{ .op = .abs, .a = mag } });
                 }
                 // Value-changing inverse cancellations (Q2.1): exp(log(x)) -> x, log(exp(x)) -> x, exp2(log2(x)) -> x, log2(exp2(x)) -> x.
                 if (opts.enable_value_changing and !prog.opt_int) {
@@ -710,6 +713,39 @@ test "exact rewrites are bit-identical and R3 prevents FMA fusion on %" {
         try optimize(allocator, &p, fma_prof, .{ .enable_value_changing = true, .enable_fma = true });
         try std.testing.expect(p.nodes.items[p.root] == .binary and p.nodes.items[p.root].binary.op == .mul);
         try std.testing.expect(p.nodes.items[p.nodes.items[p.root].binary.a] == .load_clip);
+    }
+
+    // `abs(copysign(a, b)) -> abs(a)` must keep the f32 type of `copysign` under `opt=1`: as i32,
+    // `65535 * 100000` and `abs(minInt)` wrap.
+    {
+        const fmt_i32 = ast.SampleFormat{ .is_float = false, .bits_per_sample = 32 };
+        const fmts_i32 = [_]ast.SampleFormat{fmt_i32};
+        const src = [_]i32{ 65535, -65535, 0, 7, std.math.minInt(i32) };
+        const srcs = [_][*]const u8{@ptrCast(&src)};
+        const strides = [_]isize{@sizeOf(@TypeOf(src))};
+        var dst: [src.len]f32 = @splat(0);
+
+        var p = try parser.parse(allocator, "x 1 copysign abs 100000 *", .{ .num_clips = 1, .opt_int = true });
+        defer p.deinit(allocator);
+        try lower_mod.lower(allocator, &p, fma_prof);
+        try optimize(allocator, &p, fma_prof, .{});
+        for (p.nodes.items) |n| try std.testing.expect(!(n == .binary and n.binary.op == .copysign));
+
+        try interp.evalPlane(allocator, &p, fma_prof, .{
+            .dst = @ptrCast(&dst),
+            .dst_stride = @sizeOf(@TypeOf(dst)),
+            .dst_fmt = fmt,
+            .srcs = &srcs,
+            .src_strides = &strides,
+            .src_fmts = &fmts_i32,
+            .width = src.len,
+            .height = 1,
+            .frame_n = 0,
+            .props = &.{},
+        });
+        for (src, dst) |s, d| {
+            try std.testing.expectEqual(@abs(@as(f32, @floatFromInt(s))) * 100000.0, d);
+        }
     }
 
     // Signed diff-limit collapse (contrasharpening_dehalo / sbr): exact on all finite combinations.

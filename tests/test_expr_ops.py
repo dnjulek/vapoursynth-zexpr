@@ -283,6 +283,46 @@ def test_neg_lerp_and_polyval_ops(core: vs.Core) -> None:
     assert props["Poly"] == pytest.approx(3.0)
 
 
+@pytest.mark.parametrize("fmt", [vs.GRAY8, vs.GRAY16, vs.GRAYS])
+def test_fma_addend_is_also_factor(core: vs.Core, fmt: int) -> None:
+    """`a * b - c` with `c` equal to `a` or `b`: NEON negates `c` in place, which must not negate the factor."""
+    cx = core.std.BlankClip(width=64, height=16, format=fmt, length=1, color=200)
+    cy = core.std.BlankClip(width=64, height=16, format=fmt, length=1, color=7)
+    for expr, expected in [
+        ("x 3 * x -", 400.0),
+        ("x y * x -", 1200.0),
+        ("x y * y -", 1393.0),
+        ("x x * x -", 39800.0),
+        ("x y * neg x -", -1600.0),
+        ("x y * neg y -", -1407.0),
+    ]:
+        out = core.zexpr.Expr([cx, cy], [expr], format=vs.GRAYS)
+        np.testing.assert_array_equal(plane_array(out.get_frame(0), 0), np.float32(expected), err_msg=expr)
+
+
+def test_opt1_abs_copysign_stays_float(core: vs.Core) -> None:
+    """opt=1: `copysign` returns f32, so simplifying `abs(copysign(a, b))` must not fall back to wrapping i32."""
+    cx = core.std.BlankClip(width=64, height=16, format=vs.GRAY16, length=1, color=65535)
+    for expr in ("x 1 copysign 100000 *", "x 1 copysign abs 100000 *", "x -1 copysign abs 100000 *"):
+        out = core.zexpr.Expr([cx], [expr], format=vs.GRAYS, opt=1)
+        np.testing.assert_array_equal(plane_array(out.get_frame(0), 0), np.float32(6553500000.0), err_msg=expr)
+
+
+def test_opt1_chained_pow_abs_stays_float(core: vs.Core) -> None:
+    cx = core.std.BlankClip(width=64, height=16, format=vs.GRAY16, length=1, color=65535)
+    out = core.zexpr.Expr([cx], ["x 65535 - -2147483648 + 2 pow 0.5 pow"], format=vs.GRAYS, opt=1)
+    np.testing.assert_array_equal(plane_array(out.get_frame(0), 0), np.float32(2147483648.0))
+
+
+@pytest.mark.parametrize(
+    ("expr", "reference"),
+    [("x sin 100 * x.P 0 * +", "x sin 100 *"), ("1 x sin 100 * x.P ?", "x sin 100 *")],
+)
+def test_lut_with_optimized_out_prop(core: vs.Core, expr: str, reference: str) -> None:
+    cx = make_clip(core, width=64, fmt=vs.GRAY8).std.SetFrameProps(P=3)
+    assert_same_clip(core.zexpr.Expr([cx], [expr]), core.zexpr.Expr([cx], [reference]))
+
+
 def test_vsjetpack_idiom_operators(core: vs.Core) -> None:
     """linstep, smoothstep, difflimit, absdiff, copysign, minabs, maxabs across float, u8/u16 fast paths, opt=1, and PropExpr."""
     # linstep & smoothstep (const & dynamic edges, plus exact 0.0 / 1.0 endpoints on tricky spans like 16..235)

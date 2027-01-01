@@ -381,10 +381,12 @@ pub fn compilePlane(
 
     const prop_regs = try allocator.alloc(aj.Reg, prog.props.items.len);
     defer allocator.free(prop_regs);
-    for (prog.props.items, 0..) |_, pid| {
-        const preg = b.newVec();
-        b.vecLoad(.broadcast_u32, preg, aj.Mem.ptr(props_ptr, @intCast(pid * 4)));
-        prop_regs[pid] = preg;
+    if (info.uses_props) {
+        for (prog.props.items, 0..) |_, pid| {
+            const preg = b.newVec();
+            b.vecLoad(.broadcast_u32, preg, aj.Mem.ptr(props_ptr, @intCast(pid * 4)));
+            prop_regs[pid] = preg;
+        }
     }
 
     // Phase 3 (LICM): fold compile-time width/height expressions, classify node invariance
@@ -2530,7 +2532,10 @@ fn evalDagVectors(
                     // `vmovdqa`/`vmovaps` copies.
                     const is_fma = t.op == .fmadd or t.op == .fmsub or t.op == .fnmadd or t.op == .fnmsub;
                     const c_owned = if (slots[t.c]) |sc| sc.owned else false;
-                    const reuse_c = is_fma and tc == .f32 and c_owned and soleHere(rem_uses, t.a, t.b, t.c, t.c);
+                    // NEON has no vector `a * b - c`: AsmJit emits `fneg dst, c` + `fmla/fmls dst, a, b`. With
+                    // `dst == c` the negation would also hit the factor when `c` is `a` or `b` (`x 3 * x -`).
+                    const neg_hits_factor = b.cpu.isa == .neon and (t.op == .fmsub or t.op == .fnmsub) and (t.c == t.a or t.c == t.b);
+                    const reuse_c = is_fma and tc == .f32 and c_owned and !neg_hits_factor and soleHere(rem_uses, t.a, t.b, t.c, t.c);
                     var dst: aj.Reg = undefined;
 
                     if (out_ty == .i32 and t.op == .select and tb == .i32 and tc == .i32) {
@@ -3427,6 +3432,15 @@ test "JIT-vs-oracle bit-exact parity across ISA tiers, widths, spatial, FMA, opt
         "x y * 1.5 -",
         "1.5 x y * -",
         "x 2.5 * y 0.5 * - 1.25 +",
+        // FMA whose addend is also a factor (dst reuse must not clobber the factor)
+        "x 3 * x -",
+        "x y * x -",
+        "x y * y -",
+        "x x * x -",
+        "x y * neg x -",
+        "x y * neg y -",
+        "x y * x +",
+        "x x y * -",
         // Spatial relative, extreme offsets (V1), wide reach (V12), and dynamic gather
         "x[-1,0]:c x[1,0]:m + x[0,-1]:c + x[0,1]:m +",
         "x[-9,2]:m x[9,-2]:c +",
